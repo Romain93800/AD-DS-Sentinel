@@ -30,7 +30,7 @@ param(
     [Parameter(Mandatory = $true)][string]$OutputPath,
     [string]$Server,
     [string[]]$Modules = @('domain', 'password_policy', 'domain_controllers', 'users', 'computers', 'service_accounts',
-        'privileged_groups', 'trusts', 'ous', 'gpos', 'gpp', 'acls', 'sites', 'replication', 'dns'),
+        'privileged_groups', 'trusts', 'ous', 'gpos', 'gpo_settings', 'gpp', 'acls', 'adcs', 'sites', 'replication', 'dns'),
     [switch]$SkipHostChecks
 )
 
@@ -43,7 +43,7 @@ $Modules = @($Modules | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.T
 if ($Server -and $Server -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$') { throw "Nom de serveur invalide : $Server" }
 
 Import-Module ActiveDirectory -ErrorAction Stop
-foreach ($f in @('Common', 'Domain', 'Accounts', 'PrivilegedGroups', 'Infrastructure', 'GroupPolicy', 'Acl')) {
+foreach ($f in @('Common', 'Domain', 'Accounts', 'PrivilegedGroups', 'Infrastructure', 'GroupPolicy', 'Acl', 'Adcs')) {
     . (Join-Path $PSScriptRoot "modules\$f.ps1")
 }
 Use-ADSServer -Server $Server
@@ -69,16 +69,18 @@ $snapshot['domain'] = $domain
 
 $plan = [ordered]@{
     password_policy    = @{ c = @('Get-ADDefaultDomainPasswordPolicy', 'Get-ADFineGrainedPasswordPolicy -Filter *'); b = { Get-ADSPasswordPolicy } }
-    domain_controllers = @{ c = @('Get-ADDomainController -Filter *', 'Invoke-Command <DC> { Get-ItemProperty NTDS/Lsa ; Get-SmbServerConfiguration ; Win32_Service Spooler ; Get-HotFix ; Get-WinEvent 2887 }'); b = { Get-ADSDomainControllers -SkipHostChecks:$SkipHostChecks } }
+    domain_controllers = @{ c = @('Get-ADDomainController -Filter *', 'Invoke-Command <DC> { Get-ItemProperty NTDS/Lsa/LanmanServer/Netlogon ; Get-SmbServerConfiguration ; Win32_Service Spooler/WebClient ; Get-HotFix ; Get-WinEvent 2887 }'); b = { Get-ADSDomainControllers -SkipHostChecks:$SkipHostChecks } }
     users              = @{ c = @('Get-ADUser -Filter * -Properties ...'); b = { Get-ADSUsers } }
     computers          = @{ c = @('Get-ADComputer -Filter * -Properties ...'); b = { Get-ADSComputers } }
     service_accounts   = @{ c = @('Get-ADServiceAccount -Filter *'); b = { Get-ADSServiceAccounts } }
     privileged_groups  = @{ c = @('Get-ADGroup <SID> -Properties member', 'Get-ADObject <membre> (résolution récursive)'); b = { Get-ADSPrivilegedGroups } }
-    trusts             = @{ c = @('Get-ADTrust -Filter *'); b = { Get-ADSTrusts } }
+    trusts             = @{ c = @('Get-ADTrust -Filter * -Properties whenChanged, msDS-SupportedEncryptionTypes'); b = { Get-ADSTrusts } }
     ous                = @{ c = @('Get-ADOrganizationalUnit -Filter * -Properties gPLink, gPOptions'); b = { Get-ADSOrganizationalUnits } }
     gpos               = @{ c = @('Get-GPO -All', 'Get-GPPermission -All', 'Get-ADObject (gPLink=*)'); b = { Get-ADSGpos } }
+    gpo_settings       = @{ c = @('Get-ChildItem \\<domaine>\SYSVOL\<domaine>\Policies', 'ReadAllBytes GptTmpl.inf, Machine\Registry.pol'); b = { Get-ADSGpoSettings } }
     gpp                = @{ c = @('Get-ChildItem \\<domaine>\SYSVOL\<domaine>\Policies -Recurse -Include Groups.xml,...'); b = { Get-ADSGppPasswords } }
     acls               = @{ c = @('DirectoryEntry.ObjectSecurity.GetAccessRules() sur les objets sensibles'); b = { Get-ADSAcls } }
+    adcs               = @{ c = @('Get-ADObject -SearchBase CN=Enrollment Services,CN=Public Key Services,... (pKIEnrollmentService)', 'Get-ADObject -SearchBase CN=Certificate Templates,... (pKICertificateTemplate) + DACL'); b = { Get-ADSAdcs } }
     sites              = @{ c = @('Get-ADReplicationSite -Filter *', 'Get-ADReplicationSubnet -Filter *'); b = { Get-ADSSites } }
     replication        = @{ c = @('Get-ADReplicationFailure -Scope Domain'); b = { Get-ADSReplication } }
     dns                = @{ c = @('Get-DnsServerZone -ComputerName <DC>'); b = { Get-ADSDns } }

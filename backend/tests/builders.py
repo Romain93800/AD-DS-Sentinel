@@ -6,8 +6,12 @@ finding (false-positive guard). These data never reach the application database 
 """
 from __future__ import annotations
 
+import base64
 import copy
+import struct
 from typing import Any
+
+from app.engine.gpo_parse import REG_DWORD, REG_SZ, build_pol
 
 DOM = "DC=lab,DC=local"
 SID = "S-1-5-21-1111111111-2222222222-3333333333"
@@ -15,6 +19,7 @@ NOW = "2026-12-01T10:00:00+00:00"
 RECENT = "2026-11-25T08:00:00+00:00"
 OLD = "2024-01-01T08:00:00+00:00"
 VERY_OLD = "2019-01-01T08:00:00+00:00"
+TWO_MONTHS = "2026-10-01T08:00:00+00:00"   # between builtin_admin_recent_days (35) and inactive_days (90)
 
 
 def user(sam, rid, uac=0x200, last=RECENT, pwd=RECENT, ou="CN=Users", **kw) -> dict[str, Any]:
@@ -57,8 +62,74 @@ def dc_host(**reg):
     return {"reachable": True, "error": "", "registry_ok": True, "registry": registry,
             "smb": {"enable_smb1": False, "require_signing": True},
             "spooler": {"status": "Stopped", "start_type": "Disabled"},
+            "webclient": {"status": "Absent", "start_type": "Disabled"},
             "last_hotfix": {"id": "KB5070000", "installed_on": RECENT},
             "ldap_unsigned_binds_24h": 0, "ldap_simple_binds_no_ssl_24h": 0}
+
+
+def inf_b64(text: str) -> str:
+    """GptTmpl.inf as written by Windows: UTF-16LE with BOM."""
+    return base64.b64encode(b"\xff\xfe" + text.replace("\n", "\r\n").encode("utf-16-le")).decode()
+
+
+def pol_b64(*entries) -> str:
+    """entries: (key, value, int | str)."""
+    raw = [(k, v, REG_DWORD, struct.pack("<I", d)) if isinstance(d, int) else (k, v, REG_SZ, (d + "\x00").encode("utf-16-le"))
+           for k, v, d in entries]
+    return base64.b64encode(build_pol(raw)).decode()
+
+
+DNSCLIENT = r"Software\Policies\Microsoft\Windows NT\DNSClient"
+PSLOG = r"Software\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging"
+WSUS = r"Software\Policies\Microsoft\Windows\WindowsUpdate"
+HARDENED = r"Software\Policies\Microsoft\Windows\NetworkProvider\HardenedPaths"
+DDP_ID = "31b2f340-016d-11d2-945f-00c04fb984f9"
+
+
+def ddp_settings(ps_logging: bool = True) -> dict:
+    inf = rf"""[Unicode]
+Unicode=yes
+[System Access]
+MinimumPasswordLength = 14
+ClearTextPassword = 0
+LSAAnonymousNameLookup = 0
+[Privilege Rights]
+SeDebugPrivilege = *S-1-5-32-544
+SeBackupPrivilege = *S-1-5-32-544,*S-1-5-32-551
+SeInteractiveLogonRight = *S-1-5-32-544,*S-1-5-32-551
+[Group Membership]
+*S-1-5-32-544__Memberof =
+*S-1-5-32-544__Members = *{SID}-512
+[Registry Values]
+MACHINE\System\CurrentControlSet\Control\Lsa\NoLMHash=4,1
+MACHINE\System\CurrentControlSet\Control\Lsa\LmCompatibilityLevel=4,5
+MACHINE\System\CurrentControlSet\Control\Lsa\LimitBlankPasswordUse=4,1
+MACHINE\System\CurrentControlSet\Control\Lsa\RestrictAnonymousSAM=4,1
+MACHINE\System\CurrentControlSet\Services\LDAP\LDAPClientIntegrity=4,1
+[Version]
+signature="$CHICAGO$"
+Revision=1
+"""
+    pol = [(DNSCLIENT, "EnableMulticast", 0), (WSUS, "WUServer", "https://wsus.lab.local:8531"),
+           (HARDENED, r"\\*\SYSVOL", "RequireMutualAuthentication=1, RequireIntegrity=1")]
+    if ps_logging:
+        pol.append((PSLOG, "EnableScriptBlockLogging", 1))
+    return {"gpo_id": DDP_ID, "gpttmpl": inf_b64(inf), "machine_registry_pol": pol_b64(*pol)}
+
+
+PKS = f"CN=Public Key Services,CN=Services,CN=Configuration,{DOM}"
+ENROLL_GUID = "0e10c968-78fb-11d2-90d4-00c04f79dc55"
+EKU_CLIENT = "1.3.6.1.5.5.7.3.2"
+
+
+def template(name, ekus, enrollers, name_flag=0, enrollment_flag=0x29, published=True, extra_aces=(), schema=2):
+    dn = f"CN={name},CN=Certificate Templates,{PKS}"
+    aces = [ace(f"{SID}-512", "GenericAll", "LAB\\Domain Admins"), ace(f"{SID}-519", "GenericAll", "LAB\\Enterprise Admins")]
+    aces += [ace(sid, "ExtendedRight", label, object_type=ENROLL_GUID) for sid, label in enrollers] + list(extra_aces)
+    return {"name": name, "display_name": name, "dn": dn, "schema_version": schema, "name_flag": name_flag,
+            "enrollment_flag": enrollment_flag, "ra_signature": 0, "ekus": ekus, "application_policies": ekus,
+            "published_by": ["LAB-CA"] if published else [],
+            "acl": {"object_dn": dn, "object_name": name, "object_type": "certtemplate", "owner_sid": f"{SID}-519", "aces": aces}}
 
 
 def modules_ok(*names):
@@ -66,16 +137,18 @@ def modules_ok(*names):
 
 
 ALL_MODULES = ("domain", "password_policy", "domain_controllers", "users", "computers", "service_accounts", "privileged_groups",
-               "trusts", "ous", "gpos", "gpp", "acls", "sites", "replication", "dns")
+               "trusts", "ous", "gpos", "gpo_settings", "gpp", "acls", "adcs", "sites", "replication", "dns")
 
 
 def hardened_lab() -> dict[str, Any]:
-    admin = user("Administrator", 500, uac=0x200 | 0x100000, last=RECENT, pwd=RECENT, admin_count=1)
+    admin = user("Administrator", 500, uac=0x200 | 0x100000, last=TWO_MONTHS, pwd=RECENT, admin_count=1)  # break-glass, unused
     alice_adm = user("adm-alice", 1101, uac=0x200 | 0x100000, admin_count=1)
     krbtgt = user("krbtgt", 502, uac=0x202, last=None, pwd=RECENT)
     guest = user("Guest", 501, uac=0x222, last=None, pwd=None)
     bob = user("bob", 1201)
     dc1 = computer("DC01", 1000, uac=0x82000, os="Windows Server 2025 Datacenter", ver="10.0 (26100)",
+                   ou="OU=Domain Controllers", primary_group_id=516, laps_windows=False)
+    dc2 = computer("DC02", 1001, uac=0x82000, os="Windows Server 2025 Datacenter", ver="10.0 (26100)",
                    ou="OU=Domain Controllers", primary_group_id=516, laps_windows=False)
     ws1 = computer("WS001", 1301)
     da = group("domain_admins", "Domain Admins", f"{SID}-512", [member(admin), member(alice_adm)])
@@ -89,8 +162,10 @@ def hardened_lab() -> dict[str, Any]:
               group("server_operators", "Server Operators", "S-1-5-32-549", []),
               group("backup_operators", "Backup Operators", "S-1-5-32-551", []),
               group("print_operators", "Print Operators", "S-1-5-32-550", []),
-              group("domain_controllers", "Domain Controllers", f"{SID}-516", [member(dc1, cls="computer")]),
+              group("domain_controllers", "Domain Controllers", f"{SID}-516", [member(dc1, cls="computer"), member(dc2, cls="computer")]),
               group("protected_users", "Protected Users", f"{SID}-525", [member(alice_adm)]),
+              group("pre_windows_2000", "Pre-Windows 2000 Compatible Access", "S-1-5-32-554", []),
+              group("replicator", "Replicator", "S-1-5-32-552", []),
               group("dns_admins", "DnsAdmins", f"{SID}-1102", [])]
     return {
         "schema_version": "1.0",
@@ -108,15 +183,19 @@ def hardened_lab() -> dict[str, Any]:
         "fine_grained_policies": [],
         "domain_controllers": [{"name": "DC01", "hostname": "dc01.lab.local", "computer_dn": dc1["dn"], "site": "Paris",
                                 "os": "Windows Server 2025 Datacenter", "os_version": "10.0 (26100)", "ipv4": "10.0.0.10",
-                                "is_global_catalog": True, "is_read_only": False, "fsmo_roles": ["PDCEmulator"], "host": dc_host()}],
+                                "is_global_catalog": True, "is_read_only": False, "fsmo_roles": ["PDCEmulator"], "host": dc_host()},
+                               {"name": "DC02", "hostname": "dc02.lab.local", "computer_dn": dc2["dn"], "site": "Paris",
+                                "os": "Windows Server 2025 Datacenter", "os_version": "10.0 (26100)", "ipv4": "10.0.0.11",
+                                "is_global_catalog": True, "is_read_only": False, "fsmo_roles": [], "host": dc_host()}],
         "users": [admin, alice_adm, krbtgt, guest, bob],
-        "computers": [dc1, ws1],
+        "computers": [dc1, dc2, ws1],
         "service_accounts": [{"name": "gmsa-sql", "dn": f"CN=gmsa-sql,CN=Managed Service Accounts,{DOM}", "sid": f"{SID}-1401",
                               "kind": "gmsa", "enabled": True}],
         "privileged_groups": groups,
         "trusts": [{"name": "partner.local", "target": "partner.local", "direction": "Outbound", "trust_type": "Uplevel",
                     "forest_transitive": False, "intra_forest": False, "sid_filtering_quarantined": True,
-                    "sid_filtering_forest_aware": False}],
+                    "sid_filtering_forest_aware": False, "trust_attributes": 0x4, "supported_enc_types": 0x18,
+                    "when_changed": RECENT}],
         "ous": [{"name": "Domain Controllers", "dn": f"OU=Domain Controllers,{DOM}", "links": []}],
         "gpos": [{"id": "31b2f340-016d-11d2-945f-00c04fb984f9", "name": "Default Domain Policy",
                   "dn": f"CN={{31B2F340-016D-11D2-945F-00C04FB984F9}},CN=Policies,CN=System,{DOM}", "status": "AllSettingsEnabled",
@@ -125,6 +204,7 @@ def hardened_lab() -> dict[str, Any]:
                                    "permission": "GpoEditDeleteModifySecurity"},
                                   {"trustee": "NT AUTHORITY\\Authenticated Users", "trustee_sid": "S-1-5-11",
                                    "trustee_type": "WellKnownGroup", "permission": "GpoApply"}]}],
+        "gpo_settings": [ddp_settings()],
         "gpp_passwords": [],
         "acls": [{"object_dn": DOM, "object_name": "lab.local", "object_type": "domain", "owner_sid": f"{SID}-512",
                   "aces": [ace(f"{SID}-512", "GenericAll"), ace("S-1-5-9", "ExtendedRight", object_type="1131f6ad-9c07-11d1-f79f-00c04fc2dcd2"),
@@ -139,6 +219,14 @@ def hardened_lab() -> dict[str, Any]:
                   "object_type": "gpo", "owner_sid": f"{SID}-512", "aces": [ace(f"{SID}-512", "GenericAll")]},
                  {"object_dn": admin["dn"], "object_name": "Administrator", "object_type": "user", "owner_sid": f"{SID}-512",
                   "aces": [ace("S-1-5-10", "WriteProperty", object_type="5b47d60f-6090-40b2-9f37-2a4de88f3063")]}],
+        "cert_authorities": [{"name": "LAB-CA", "dn": f"CN=LAB-CA,CN=Enrollment Services,{PKS}", "dns_hostname": "pki01.lab.local",
+                              "templates": ["User"],
+                              "certificates": [{"subject": "CN=LAB-CA, DC=lab, DC=local", "thumbprint": "AB" * 20,
+                                                "signature_algorithm": "sha256RSA", "signature_oid": "1.2.840.113549.1.1.11",
+                                                "key_algorithm": "RSA", "key_size": 4096, "not_after": "2035-01-01T00:00:00+00:00"}]}],
+        # User template: real flags (0xA6000000 stored as a signed 32-bit integer), Domain Users may enroll - not vulnerable
+        "cert_templates": [template("User", [EKU_CLIENT, "1.3.6.1.4.1.311.10.3.4", "1.3.6.1.5.5.7.3.4"], [(f"{SID}-513", "LAB\\Domain Users")],
+                                    name_flag=-1509949440)],
         "sites": [{"name": "Paris", "subnets": ["10.0.0.0/24"]}],
         "subnets": [{"name": "10.0.0.0/24", "site": "Paris"}],
         "replication_failures": [],
@@ -240,6 +328,73 @@ def vulnerable_lab() -> dict[str, Any]:
     pg["administrators"]["effective_members"] += [member(disabled), member(hd_member, [helpdesk["dn"]])]
     pg["protected_users"]["direct_members"] = pg["protected_users"]["effective_members"] = []
     users["adm-alice"]["pwd_last_set"] = OLD                                                                       # PRV-010
+    users["Administrator"]["last_logon"] = RECENT                                                                 # PRV-011
+    # PRV-012: Protected Users emptied above -> adm-alice (and adm-0..4) are Tier 0 accounts outside the group
+    # ---- PingCastle gap batch 1
+    s["users"].append(user("noexpire", 1211, uac=0x200 | 0x10000))                                               # ACC-011
+    s["users"].append(user("hidden", 1212, primary_group_id=512))                                                 # ACC-012 (critical)
+    s["computers"].append(computer("LEGACY01", 1306, uac=0x1000 | 0x80))                                          # ACC-013
+    s["users"].append(user("former-admin", 1213, admin_count=1))                                                  # ACC-014
+    s["users"].append(user("dup", 1214, dn=f"CN=dup\\0ACNF:6f1d2b3c-0000-4000-8000-000000000001,CN=Users,{DOM}"))  # ACC-015
+    h = list("0" * 21)
+    h[2], h[6], h[7], h[9], h[15], h[19], h[20] = "1", "2", "1", "1", "8", "2", "1"                            # LDP-005/003/004, marker, ACL-010, marker, LDP-006
+    s["domain"]["ds_heuristics"] = "".join(h)
+    fsp = lambda sid: {"dn": f"CN={sid},CN=ForeignSecurityPrincipals,{DOM}", "sid": sid, "name": None,
+                       "object_class": "foreignSecurityPrincipal", "enabled": None, "path": []}
+    pg["pre_windows_2000"]["direct_members"] = pg["pre_windows_2000"]["effective_members"] = [fsp("S-1-5-7"), fsp("S-1-5-11")]  # LDP-007/008
+    host = s["domain_controllers"][0]["host"]
+    host["registry"].update(RestrictAnonymousSAM=0, RefusePasswordChange=1)                                       # AUTH-007, INF-021
+    host["webclient"] = {"status": "Running", "start_type": "Manual"}                                            # AUTH-008
+    s["computers"].append(computer("OLDPC", 1307, last=OLD))                                                      # INF-012
+    s["computers"].append(computer("FROZEN01", 1308, pwd_last_set=OLD))                                           # INF-013
+    dc2 = next(c for c in s["computers"] if c["name"] == "DC02")
+    dc2["last_logon"], dc2["pwd_last_set"] = OLD, OLD                                                             # INF-014, INF-015 (retired DC)
+    s["domain_controllers"] = [d for d in s["domain_controllers"] if d["name"] != "DC02"]                       # INF-016
+    s["trusts"].append({"name": "nt4.legacy", "target": "NT4LEGACY", "direction": "Inbound", "trust_type": "Downlevel",
+                        "forest_transitive": False, "intra_forest": False, "trust_attributes": 0,
+                        "supported_enc_types": None, "when_changed": RECENT})                                      # INF-017
+    s["trusts"][0].update(trust_attributes=0x800, supported_enc_types=0x4, when_changed=OLD)                     # INF-018/019/020
+    # ---- PingCastle gap batch 2: GPO content
+    s["gpo_settings"] = [ddp_settings(ps_logging=False)]                                                          # GPO-007
+    base_id = "cccccccc-0000-0000-0000-000000000003"
+    s["gpos"].append({"id": base_id, "name": "Workstation Baseline", "status": "AllSettingsEnabled",
+                      "dn": f"CN={{{base_id.upper()}}},CN=Policies,CN=System,{DOM}",
+                      "links": [{"target_dn": f"OU=Workstations,{DOM}", "enabled": True, "enforced": False},
+                                {"target_dn": f"OU=Domain Controllers,{DOM}", "enabled": True, "enforced": False}], "permissions": []})
+    bad_inf = rf"""[System Access]
+ClearTextPassword = 1
+LSAAnonymousNameLookup = 1
+[Privilege Rights]
+SeDebugPrivilege = *S-1-5-32-544,*S-1-5-11
+SeInteractiveLogonRight = *S-1-5-32-544,Everyone
+[Group Membership]
+*S-1-5-32-544__Members = *{SID}-512,*{SID}-513
+[Registry Values]
+MACHINE\System\CurrentControlSet\Control\Lsa\NoLMHash=4,0
+MACHINE\System\CurrentControlSet\Control\Lsa\LmCompatibilityLevel=4,1
+MACHINE\System\CurrentControlSet\Control\Lsa\LimitBlankPasswordUse=4,0
+MACHINE\System\CurrentControlSet\Control\Lsa\RestrictAnonymousSAM=4,0
+MACHINE\System\CurrentControlSet\Services\LDAP\LDAPClientIntegrity=4,0
+"""
+    s["gpo_settings"].append({"gpo_id": base_id, "gpttmpl": inf_b64(bad_inf), "machine_registry_pol": pol_b64(
+        (DNSCLIENT, "EnableMulticast", 1), (WSUS, "WUServer", "http://wsus.lab.local:8530"),
+        (HARDENED, r"\\*\SYSVOL", "RequireMutualAuthentication=0, RequireIntegrity=1"))})
+    # ---- PingCastle gap batch 3: ADCS
+    du, au = (f"{SID}-513", "LAB\\Domain Users"), ("S-1-5-11", "NT AUTHORITY\\Authenticated Users")
+    s["cert_templates"] += [
+        template("VulnWeb", [EKU_CLIENT], [du], name_flag=0x1),                                                   # PKI-001 (ESC1)
+        template("AnyPurpose", [], [au]),                                                                         # PKI-002 (ESC2)
+        template("AgentTpl", ["1.3.6.1.4.1.311.20.2.1"], [du]),                                                   # PKI-003 (ESC3)
+        template("NoSecExt", [EKU_CLIENT], [du], enrollment_flag=0x80029),                                        # PKI-005 (ESC9)
+        template("Editable", [EKU_CLIENT], [], published=False, extra_aces=[ace("S-1-5-11", "GenericWrite", au[1])]),  # PKI-004 (ESC4)
+    ]
+    s["cert_authorities"][0]["templates"] += ["VulnWeb", "AnyPurpose", "AgentTpl", "NoSecExt"]
+    s["cert_authorities"][0]["certificates"].append({"subject": "CN=LAB-CA-OLD", "thumbprint": "CD" * 20, "signature_algorithm": "sha1RSA",
+                                                     "signature_oid": "1.2.840.113549.1.1.5", "key_algorithm": "RSA", "key_size": 1024,
+                                                     "not_after": "2030-01-01T00:00:00+00:00"})                          # PKI-006
+    # GPO-006 (EnableMulticast=1), 008 (NoLMHash), 009 (ClearTextPassword), 010 (LmCompat 1), 011 (SeDebug Auth Users),
+    # 012 (logon on DCs for Everyone), 013 (Domain Users in local Administrators), 014 (anonymous), 015 (LDAP client),
+    # 016 (blank passwords), 017 (hardened paths), 018 (WSUS http)
     return s
 
 

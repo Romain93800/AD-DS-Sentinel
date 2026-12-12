@@ -6,10 +6,11 @@ from ...powershell.literals import q
 from ...powershell.templates import wrap
 from ..base import AnalysisContext, Check, CheckOutcome, ObjectFinding, RemediationStep
 from ..registry import register
-from ._common import REF, dc_registry_step
+from ._common import REF, dc_registry_step, dsheuristics_step, remove_group_member_step
 
 NTDS = r"HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters"
 LSA = r"HKLM:\SYSTEM\CurrentControlSet\Control\Lsa"
+SRV = r"HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters"
 HOST_CMD = ("Invoke-Command -ComputerName <DC> { Get-ItemProperty " + NTDS + ", " + LSA +
             "; Get-SmbServerConfiguration; Get-Service Spooler; Get-HotFix }")
 
@@ -516,3 +517,347 @@ class NoLmHash(Check):
                                 title=f"Interdire le stockage des hashs LM sur {obj.name}", risk="low", prerequisites=[],
                                 current=0, gpo_setting="Sécurité réseau : ne pas stocker de valeurs de hachage LAN Manager = Activé",
                                 why="NoLMHash = 1 : aucun hash LM ne sera stocké lors des prochains changements de mot de passe.")
+
+
+# --------------------------------------------------------------------------- dSHeuristics (forest-wide)
+DSH_CMD = "Get-ADObject 'CN=Directory Service,CN=Windows NT,CN=Services,<ConfigurationNC>' -Properties dSHeuristics"
+DSH_TECH = ("Attribut dSHeuristics de CN=Directory Service,CN=Windows NT,CN=Services,<Configuration> (MS-ADTS 6.1.1.2.4.1.2) : "
+            "chaîne dont chaque caractère active un comportement de l'annuaire pour toute la forêt.")
+
+
+class _DsHeuristicsCheck(Check):
+    """One dSHeuristics character (1-based ``position``) holding a non-default, weakening value."""
+    category = "ldap_auth"
+    requires = ("domain",)
+    collection_commands = [DSH_CMD]
+    references = [REF["anonymous_ldap"]]
+    position: int
+    fix_title: str = ""
+    fix_why: str = ""
+    fix_risk = "medium"
+    fix_prerequisites: list[str] = []
+
+    def is_bad(self, char: str) -> bool:
+        return char != "0"
+
+    def evaluate(self, ctx):
+        d = ctx.domain
+        h = d.ds_heuristics or ""
+        if len(h) >= self.position and self.is_bad(h[self.position - 1]):
+            dn = f"CN=Directory Service,CN=Windows NT,CN=Services,{d.configuration_dn}" if d.configuration_dn else None
+            obj = ObjectFinding(name="Directory Service", object_type="configuration", distinguished_name=dn,
+                                attribute=f"dSHeuristics (caractère {self.position})", current_value=h,
+                                recommended_value=h[:self.position - 1] + "0" + h[self.position:],
+                                details={"position": self.position, "char": h[self.position - 1]})
+            return CheckOutcome("fail", [obj])
+        return CheckOutcome("pass", evidence={"dSHeuristics": h or None, "position": self.position})
+
+    def remediation(self, obj, ctx):
+        return dsheuristics_step(self.id, obj, position=self.position, title=self.fix_title, why=self.fix_why,
+                                 risk=self.fix_risk, prerequisites=list(self.fix_prerequisites))
+
+
+@register
+class AnonymousNspi(_DsHeuristicsCheck):
+    id = "ADS-LDP-004"
+    title = "Accès NSPI anonyme autorisé (dSHeuristics)"
+    severity = "medium"
+    position = 8
+    description = "Le 8e caractère de dSHeuristics (fAllowAnonNSPI) est différent de 0 : les appels anonymes à l'interface RPC NSPI sont acceptés."
+    technical_details = DSH_TECH + " fAllowAnonNSPI (position 8) : toute valeur autre que « 0 » autorise un bind NSPI anonyme (carnet d'adresses)."
+    risk = "Énumération anonyme des utilisateurs et de leurs attributs via le protocole de carnet d'adresses (MS-NSPI)."
+    business_risk = "Reconnaissance de l'organisation sans authentification."
+    detection = "len(dSHeuristics) ≥ 8 ET dSHeuristics[8] ≠ '0'."
+    recommendation = "Remettre le 8e caractère à 0."
+    regression_risk = "Faible : seuls d'anciens clients de messagerie non authentifiés utilisaient ce mode."
+    validation_procedure = "Le 8e caractère de dSHeuristics vaut 0 (ou la chaîne est plus courte)."
+    fix_title = "Interdire l'accès NSPI anonyme (dSHeuristics)"
+    fix_why = "Remet fAllowAnonNSPI à 0 : seuls les clients authentifiés peuvent ouvrir une session NSPI."
+
+
+@register
+class DoListObject(_DsHeuristicsCheck):
+    id = "ADS-LDP-005"
+    title = "Mode de visibilité « List Object » activé (dSHeuristics)"
+    severity = "low"
+    position = 3
+    description = "Le 3e caractère de dSHeuristics (fDoListObject) vaut 1 : la permission « List Object » est évaluée objet par objet."
+    technical_details = DSH_TECH + (" fDoListObject (position 3) = « 1 » active l'évaluation du droit List Object. Ce mode, rarement utilisé, "
+                                    "masque des objets aux comptes non autorisés et complique la lecture des délégations ; il est souvent hérité "
+                                    "d'une tentative de « cacher » des objets plutôt que de les protéger.")
+    risk = "Délégations difficiles à auditer ; des objets peuvent être invisibles aux outils d'administration et d'audit."
+    business_risk = "Angles morts dans la supervision de l'annuaire."
+    detection = "len(dSHeuristics) ≥ 3 ET dSHeuristics[3] = '1'."
+    recommendation = "Vérifier si une délégation repose sur ce mode ; sinon remettre le caractère à 0."
+    regression_risk = "Moyen : des objets jusque-là masqués redeviennent visibles aux utilisateurs authentifiés."
+    validation_procedure = "Le 3e caractère de dSHeuristics vaut 0."
+    fix_title = "Désactiver le mode List Object (dSHeuristics)"
+    fix_why = "Remet fDoListObject à 0 : la visibilité des objets redevient régie par les permissions de lecture standard."
+    fix_prerequisites = ["Identifier les OU ou objets volontairement masqués par ce mode et valider avec leurs propriétaires qu'ils peuvent redevenir visibles."]
+
+    def is_bad(self, char):
+        return char == "1"
+
+
+@register
+class UniquenessDisabled(_DsHeuristicsCheck):
+    id = "ADS-LDP-006"
+    title = "Contrôle d'unicité des UPN/SPN désactivé (dSHeuristics)"
+    severity = "medium"
+    position = 21
+    description = "Le 21e caractère de dSHeuristics (DoNotVerifyUPNAndOrSPNUniqueness) désactive la vérification d'unicité des UPN et/ou SPN."
+    technical_details = DSH_TECH + (" Position 21 (AD DS) : bit 0 = pas de contrôle d'unicité UPN, bit 1 = pas de contrôle SPN, bit 2 = pas de "
+                                    "contrôle des alias SPN. Depuis novembre 2021, les DC refusent les doublons par défaut.")
+    risk = "Des UPN ou SPN en double permettent des usurpations Kerberos (ticket émis pour le mauvais compte) et des conflits d'authentification."
+    business_risk = "Usurpation d'identité de services ou d'utilisateurs."
+    detection = "len(dSHeuristics) ≥ 21 ET dSHeuristics[21] ≠ '0'."
+    recommendation = "Rechercher les doublons existants (setspn -X, recherche d'UPN), les corriger, puis remettre le caractère à 0."
+    regression_risk = "Moyen : les créations ou modifications introduisant un doublon seront refusées."
+    validation_procedure = "Le 21e caractère de dSHeuristics vaut 0 ; setspn -X ne retourne aucun doublon."
+    fix_title = "Réactiver le contrôle d'unicité UPN/SPN (dSHeuristics)"
+    fix_why = "Remet le caractère 21 à 0 : le DC refuse à nouveau les UPN et SPN en double."
+    fix_prerequisites = ["Corriger d'abord les doublons existants : setspn -X -F (SPN) et recherche des userPrincipalName identiques."]
+
+
+# --------------------------------------------------------------------------- Pre-Windows 2000 Compatible Access
+PREWIN_TECH = ("Le groupe intégré « Accès compatible pré-Windows 2000 » (S-1-5-32-554) dispose de droits de lecture étendus sur les "
+               "utilisateurs, groupes et la racine du domaine.")
+
+
+class _PreWin2000Check(Check):
+    category = "ldap_auth"
+    requires = ("privileged_groups",)
+    collection_commands = ["Get-ADGroup S-1-5-32-554 -Properties member"]
+    references = [{"title": "Pre-Windows 2000 Compatible Access - Active Directory security groups (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/windows-server/identity/ad-ds/manage/understand-security-groups#pre-windows-2000-compatible-access"}]
+    member_sids: dict[str, str] = {}
+
+    def evaluate(self, ctx):
+        g = ctx.groups_by_key.get("pre_windows_2000")
+        if g is None:
+            return CheckOutcome("not_evaluated", message="Groupe « Accès compatible pré-Windows 2000 » non collecté.")
+        objs = [ObjectFinding(name=self.member_sids[m.sid], object_type=m.object_class or "foreignSecurityPrincipal",
+                              distinguished_name=m.dn, sid=m.sid, attribute=f"membre de {g.name}", current_value="membre direct",
+                              recommended_value="non membre", details={"group_dn": g.dn, "group_name": g.name})
+                for m in g.direct_members if m.sid in self.member_sids]
+        return CheckOutcome("fail" if objs else "pass", objs, evidence={"members": [m.sid or m.dn for m in g.direct_members]})
+
+    def remediation(self, obj, ctx):
+        return remove_group_member_step(self.id, group_dn=obj.details["group_dn"], group_name=obj.details["group_name"],
+                                        member_dn=obj.distinguished_name or "", member_name=obj.name, risk=self.fix_risk,
+                                        prerequisites=list(self.prerequisites),
+                                        why="Retire le principal du groupe : il perd les droits de lecture hérités de la compatibilité pré-Windows 2000.")
+
+    fix_risk = "medium"
+
+
+@register
+class PreWin2000Anonymous(_PreWin2000Check):
+    id = "ADS-LDP-007"
+    title = "Accès anonyme via le groupe « pré-Windows 2000 »"
+    severity = "high"
+    member_sids = {"S-1-5-7": "ANONYMOUS LOGON", "S-1-1-0": "Everyone"}
+    description = "Anonymous Logon ou Everyone est membre du groupe « Accès compatible pré-Windows 2000 »."
+    technical_details = PREWIN_TECH + " Si Anonymous Logon (ou Everyone avec EveryoneIncludesAnonymous) en est membre, une session anonyme peut lire l'annuaire."
+    risk = "Énumération anonyme des comptes, groupes et de leur appartenance (null session), préalable à la pulvérisation de mots de passe."
+    business_risk = "Reconnaissance complète de l'organisation sans aucun identifiant."
+    detection = "Membre direct de S-1-5-32-554 ayant le SID S-1-5-7 (Anonymous Logon) ou S-1-1-0 (Everyone)."
+    recommendation = "Retirer Anonymous Logon et Everyone du groupe."
+    prerequisites = ["Vérifier qu'aucune application historique (serveurs RAS NT4, anciens NAS) n'interroge l'annuaire anonymement.",
+                     "Le changement s'applique aux nouvelles sessions."]
+    regression_risk = "Faible à moyen : applications très anciennes reposant sur des sessions anonymes."
+    validation_procedure = "Le groupe ne contient plus ni S-1-5-7 ni S-1-1-0."
+
+
+@register
+class PreWin2000AuthenticatedUsers(_PreWin2000Check):
+    id = "ADS-LDP-008"
+    title = "« Utilisateurs authentifiés » membre du groupe « pré-Windows 2000 »"
+    severity = "low"
+    fix_risk = "medium"
+    member_sids = {"S-1-5-11": "Authenticated Users"}
+    description = "Authenticated Users est membre du groupe « Accès compatible pré-Windows 2000 »."
+    technical_details = PREWIN_TECH + " Avec Authenticated Users, tout compte (y compris un compte ordinateur créé grâce au MachineAccountQuota) hérite de ces lectures étendues."
+    risk = "Lecture d'attributs normalement restreints (ex. appartenances, informations de comptes) par n'importe quel compte du domaine."
+    business_risk = "Facilite la cartographie de l'annuaire par un attaquant disposant d'un compte quelconque."
+    detection = "Membre direct de S-1-5-32-554 ayant le SID S-1-5-11."
+    recommendation = "Retirer Authenticated Users du groupe après avoir vérifié la compatibilité des applications."
+    prerequisites = ["Tester en préproduction : certaines applications (anciens serveurs RAS/IAS, NAS, outils d'annuaire) lisent des attributs via ce groupe.",
+                     "Le changement s'applique aux nouvelles sessions."]
+    regression_risk = "Moyen : applications lisant des attributs utilisateur sous un compte non privilégié."
+    validation_procedure = "Le groupe ne contient plus S-1-5-11."
+
+
+# --------------------------------------------------------------------------- anonymous sessions on DCs
+NULL_SESSION_VALUES = (
+    # (registry value, key, bad predicate, recommended, default, GPO setting)
+    ("RestrictAnonymousSAM", LSA, lambda v: v == 0, 1, 1,
+     "Accès réseau : ne pas autoriser l'énumération anonyme des comptes SAM = Activé"),
+    ("EveryoneIncludesAnonymous", LSA, lambda v: v == 1, 0, 0,
+     "Accès réseau : les autorisations Tout le monde s'appliquent aux utilisateurs anonymes = Désactivé"),
+    ("RestrictNullSessAccess", SRV, lambda v: v == 0, 1, 1,
+     "Accès réseau : restreindre l'accès anonyme aux canaux nommés et aux partages = Activé"),
+)
+
+
+@register
+class NullSessions(Check):
+    id = "ADS-AUTH-007"
+    title = "Sessions anonymes (null sessions) autorisées sur des contrôleurs de domaine"
+    category = "ldap_auth"
+    severity = "high"
+    description = "Des paramètres de sécurité d'un DC autorisent l'énumération anonyme (SAM, canaux nommés, partages)."
+    technical_details = ("Valeurs effectives : " + LSA + r"\RestrictAnonymousSAM (défaut 1), " + LSA + r"\EveryoneIncludesAnonymous (défaut 0), "
+                         + SRV + r"\RestrictNullSessAccess (défaut 1). Une valeur absente vaut le défaut sûr.")
+    risk = "Énumération anonyme des comptes et des partages via SMB/RPC (enum4linux, rpcclient), puis attaques ciblées."
+    business_risk = "Reconnaissance de l'organisation sans identifiant."
+    detection = "RestrictAnonymousSAM = 0 OU EveryoneIncludesAnonymous = 1 OU RestrictNullSessAccess = 0 sur un DC joignable."
+    recommendation = "Restaurer les valeurs par défaut sûres via la GPO des contrôleurs de domaine (Options de sécurité > Accès réseau)."
+    references = [{"title": "Network access: Do not allow anonymous enumeration of SAM accounts (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/previous-versions/windows/it-pro/windows-10/security/threat-protection/security-policy-settings/network-access-do-not-allow-anonymous-enumeration-of-sam-accounts"}]
+    requires = ("domain_controllers",)
+    collection_commands = [HOST_CMD.replace("Get-SmbServerConfiguration", SRV + "; Get-SmbServerConfiguration")]
+    regression_risk = "Faible : seules des applications très anciennes reposent sur les sessions anonymes."
+    validation_procedure = "Relire les trois valeurs : RestrictAnonymousSAM = 1, EveryoneIncludesAnonymous = 0, RestrictNullSessAccess = 1."
+
+    def evaluate(self, ctx):
+        evaluated, unknown = _hosts(ctx)
+        objs = []
+        for dc in evaluated:
+            if not dc.host.registry_ok:
+                unknown.append(dc.name)
+                continue
+            for name, key, bad, rec, default, gpo in NULL_SESSION_VALUES:
+                v = getattr(dc.host.registry, name)
+                if v is not None and bad(v):
+                    objs.append(dc_obj(dc, name, v, rec, raw_value=v, key=key, gpo=gpo))
+        return _outcome(objs, [d for d in evaluated if d.name not in unknown], unknown)
+
+    def remediation(self, obj, ctx):
+        return dc_registry_step(self.id, dc_host=obj.details["hostname"], key=obj.details["key"], value_name=obj.attribute,
+                                value=int(obj.recommended_value), title=f"Restreindre l'accès anonyme ({obj.attribute}) sur {obj.name}",
+                                risk="low", prerequisites=["Vérifier qu'aucune application historique n'utilise de session anonyme vers ce DC."],
+                                current=obj.details.get("raw_value"), gpo_setting=obj.details["gpo"],
+                                why=f"Positionne {obj.attribute} = {obj.recommended_value}, valeur sûre par défaut de Windows Server.")
+
+
+def service_disable_step(check_id: str, obj: ObjectFinding, service: str, *, prerequisites: list[str], gpo_hint: str) -> RemediationStep:
+    """Stop and disable a Windows service on a DC through WinRM, restoring the previous start type on rollback."""
+    host = q(obj.details["hostname"], "hostname")
+    svc = q(service, "service")
+    start = obj.details.get("start_type") or "Manual"
+    start_q = q(start if start in ("Automatic", "Manual", "Disabled", "AutomaticDelayedStart") else "Manual", "service")
+    read = ("Invoke-Command -ComputerName $Target -ScriptBlock { param($n) $s = Get-Service -Name $n; '{0}/{1}' -f $s.Status, $s.StartType } "
+            "-ArgumentList $Service")
+    body = f"""
+$Target = {host}
+$Service = {svc}
+$ADS.before = {read}
+Invoke-Command -ComputerName $Target -ScriptBlock {{ param($n) Stop-Service -Name $n -Force; Set-Service -Name $n -StartupType Disabled }} -ArgumentList $Service
+$ADS.after = {read}
+$ADS.compliant = ($ADS.after -eq 'Stopped/Disabled')
+"""
+    rollback = f"""
+$Target = {host}
+$Service = {svc}
+$Start = {start_q}
+Invoke-Command -ComputerName $Target -ScriptBlock {{ param($n, $t) Set-Service -Name $n -StartupType $t }} -ArgumentList $Service, $Start
+$ADS.after = {read}
+$ADS.compliant = $true
+"""
+    verify = f"""
+$Target = {host}
+$Service = {svc}
+$ADS.after = {read}
+$ADS.compliant = ($ADS.after -eq 'Stopped/Disabled')
+"""
+    title = f"Désactiver le service {service} sur {obj.name}"
+    target = obj.details["hostname"]
+    return RemediationStep(
+        title=title, risk="low",
+        script=wrap("remediation", check_id, title, target, body, modules=(), pin_server=False),
+        rollback_script=wrap("rollback", check_id, "Rollback: " + title, target, rollback, modules=(), pin_server=False),
+        verification_script=wrap("verification", check_id, "Verify: " + title, target, verify, modules=(), pin_server=False),
+        prerequisites=prerequisites + ["WinRM accessible.", f"Méthode durable : {gpo_hint}"],
+        explanation=[{"command": f"Stop-Service -Name {service} -Force", "explanation": "Arrête immédiatement le service."},
+                     {"command": f"Set-Service -Name {service} -StartupType Disabled", "explanation": "Empêche son redémarrage."},
+                     {"command": "Set-Service -StartupType <type précédent> (rollback)",
+                      "explanation": "Le retour arrière restaure le type de démarrage d'origine (le service redémarrera à sa prochaine sollicitation)."}],
+        changes=[{"object": target, "attribute": service, "before": obj.current_value, "after": "Stopped / Disabled"}])
+
+
+@register
+class WebClientOnDcs(Check):
+    id = "ADS-AUTH-008"
+    title = "Service WebClient présent et actif sur des contrôleurs de domaine"
+    category = "ldap_auth"
+    severity = "medium"
+    description = "Le service WebClient (redirecteur WebDAV) est installé et non désactivé sur un DC."
+    technical_details = ("Le redirecteur WebDAV permet de forcer une authentification du DC en HTTP vers une machine contrôlée "
+                         "(coercition via chemin UNC « \\\\hôte@port\\... »). Contrairement au SMB, l'authentification HTTP peut être relayée vers LDAP.")
+    risk = "Coercition d'authentification du DC puis relais NTLM vers LDAP/ADCS (prise de contrôle de comptes, RBCD, certificats)."
+    business_risk = "Compromission du domaine depuis le réseau interne."
+    detection = "Service WebClient présent ET (Running OU type de démarrage ≠ Disabled)."
+    recommendation = "Désactiver le service WebClient sur les DC, ou désinstaller la fonctionnalité qui l'apporte (Expérience utilisateur / WebDAV)."
+    references = [{"title": "WebClient service - Windows services security guidance (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/windows-server/security/windows-services/security-guidelines-for-disabling-system-services-in-windows-server"}]
+    requires = ("domain_controllers",)
+    collection_commands = [HOST_CMD.replace("Get-Service Spooler", "Get-CimInstance Win32_Service (Spooler, WebClient)")]
+    regression_risk = "Faible : un DC n'a pas besoin d'accéder à des partages WebDAV."
+    validation_procedure = "Service WebClient absent, ou arrêté avec StartType = Disabled."
+
+    def evaluate(self, ctx):
+        evaluated, unknown = _hosts(ctx)
+        objs, ev = [], []
+        for dc in evaluated:
+            s = dc.host.webclient
+            if s is None:
+                unknown.append(dc.name)
+                continue
+            ev.append(dc)
+            if (s.status or "").lower() == "absent":
+                continue
+            if (s.status or "").lower() == "running" or (s.start_type or "").lower() != "disabled":
+                objs.append(dc_obj(dc, "WebClient", f"{s.status} / {s.start_type}", "Absent ou Stopped / Disabled", start_type=s.start_type))
+        return _outcome(objs, ev, unknown)
+
+    def remediation(self, obj, ctx):
+        return service_disable_step(self.id, obj, "WebClient", prerequisites=["Vérifier qu'aucun outil d'administration du DC n'utilise WebDAV."],
+                                    gpo_hint="GPO « Services système > WebClient = Désactivé » sur l'OU Domain Controllers.")
+
+
+ADMINSD_EX_MASK = {0x1: "Account Operators", 0x2: "Server Operators", 0x4: "Print Operators", 0x8: "Backup Operators"}
+
+
+@register
+class AdminSdExMask(_DsHeuristicsCheck):
+    id = "ADS-ACL-010"
+    category = "permissions"
+    title = "Groupes d'opérateurs exclus de la protection AdminSDHolder (dSHeuristics)"
+    severity = "medium"
+    position = 16
+    description = "Le 16e caractère de dSHeuristics (dwAdminSDExMask) exclut un ou plusieurs groupes d'opérateurs de la protection SDProp."
+    technical_details = DSH_TECH + (" dwAdminSDExMask (position 16) : chiffre hexadécimal dont les bits retirent de la protection AdminSDHolder "
+                                    "Account Operators (1), Server Operators (2), Print Operators (4) et Backup Operators (8). "
+                                    "Les membres de ces groupes, qui restent très privilégiés, voient alors leurs ACL régies par la délégation de leur OU.")
+    risk = "Des comptes à privilèges élevés deviennent modifiables par les délégations de leur OU (réinitialisation de mot de passe, prise de contrôle)."
+    business_risk = "Escalade vers des groupes capables de compromettre les contrôleurs de domaine."
+    detection = "len(dSHeuristics) ≥ 16 ET dSHeuristics[16] ≠ '0'."
+    recommendation = "Remettre le 16e caractère à 0 et, si besoin, vider plutôt les groupes d'opérateurs (ADS-PRV-004)."
+    references = [REF["anonymous_ldap"], REF["adminsdholder"]]
+    regression_risk = "Faible : SDProp protégera à nouveau les membres de ces groupes (héritage désactivé sur leurs comptes)."
+    validation_procedure = "Le 16e caractère de dSHeuristics vaut 0."
+    fix_title = "Rétablir la protection AdminSDHolder des groupes d'opérateurs (dSHeuristics)"
+    fix_why = "Remet dwAdminSDExMask à 0 : SDProp protège de nouveau les quatre groupes d'opérateurs."
+
+    def evaluate(self, ctx):
+        out = super().evaluate(ctx)
+        for o in out.objects:
+            try:
+                mask = int(o.details["char"], 16)
+            except ValueError:
+                continue
+            o.details["excluded_groups"] = [n for bit, n in ADMINSD_EX_MASK.items() if mask & bit]
+            # current_value must stay the raw dSHeuristics string: the remediation re-validates and compares it
+            o.attribute = f"dSHeuristics (caractère 16 – exclus : {', '.join(o.details['excluded_groups']) or '?'})"
+        return out

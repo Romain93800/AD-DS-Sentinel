@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from ...collector.snapshot import Member, PrivilegedGroup
 from ...powershell.literals import comment_safe, q
-from ..base import TIER0_GROUP_KEYS, AnalysisContext, Check, CheckOutcome, ObjectFinding, sid_rid
+from ...powershell.templates import wrap
+from ..base import TIER0_GROUP_KEYS, AnalysisContext, Check, CheckOutcome, ObjectFinding, RemediationStep, sid_rid
 from ..registry import register
 from . import fmt_days
 from ._common import REF, manual_step, remove_group_member_step
@@ -331,3 +332,144 @@ Get-ADUser -Server $Server -Identity $Identity -Properties pwdLastSet | Select-O
         return manual_step(self.id, f"Renouveler le mot de passe de {obj.name}", obj.distinguished_name or obj.name, body, risk="low",
                            prerequisites=["Coordination avec le titulaire du compte."],
                            explanation=[{"command": "Set-ADUser -ChangePasswordAtLogon $true", "explanation": "Force le changement à la prochaine ouverture de session interactive."}])
+
+
+@register
+class BuiltinAdminUsed(Check):
+    id = "ADS-PRV-011"
+    title = "Compte Administrator intégré utilisé récemment"
+    category = "privileged"
+    severity = "medium"
+    description = "Le compte Administrator intégré (RID 500) s'est connecté au cours des « builtin_admin_recent_days » derniers jours."
+    technical_details = ("Le compte RID 500 ne peut pas être verrouillé par la stratégie de verrouillage et n'est rattaché à aucune personne : "
+                         "son usage courant empêche toute imputabilité. Il doit être réservé à la récupération (compte de secours).")
+    risk = "Compte partagé, non nominatif et non verrouillable utilisé au quotidien : cible privilégiée de la pulvérisation de mots de passe."
+    business_risk = "Absence d'imputabilité des actions d'administration."
+    detection = "RID 500, activé, lastLogonTimestamp plus récent que le seuil."
+    recommendation = ("Utiliser des comptes d'administration nominatifs ; mettre le compte Administrator sous enveloppe "
+                      "(mot de passe long conservé au coffre) et superviser chacune de ses connexions (événements 4624/4768).")
+    references = [REF["privileged"]]
+    requires = ("users",)
+    collection_commands = ["Get-ADUser -Filter * -Properties lastLogonTimestamp (RID 500)"]
+    regression_risk = "Aucun pour la détection ; vérifier qu'aucun service ne s'exécute sous ce compte avant de changer son mot de passe."
+    validation_procedure = "Aucune connexion du compte RID 500 dans la période de seuil."
+
+    def evaluate(self, ctx):
+        limit = ctx.settings["builtin_admin_recent_days"]
+        for u in ctx.snapshot.users:
+            if sid_rid(u.sid) == 500 and u.sid.startswith(ctx.domain_sid + "-"):
+                last = ctx.days_since(u.last_logon)
+                if u.enabled and last is not None and last <= limit:
+                    obj = ObjectFinding(name=u.sam, object_type="user", distinguished_name=u.dn, sid=u.sid,
+                                        attribute="lastLogonTimestamp", current_value=u.last_logon,
+                                        recommended_value=f"aucune connexion depuis {limit} jours", details={"last_logon_days": int(last)})
+                    return CheckOutcome("fail", [obj], evidence={"threshold_days": limit})
+                return CheckOutcome("pass", evidence={"threshold_days": limit, "last_logon": u.last_logon})
+        return CheckOutcome("not_evaluated", message="Compte RID 500 absent du snapshot.")
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        body = f"""
+# Identifier d'où et par qui le compte est utilisé (sur chaque DC, journal Sécurité) :
+Get-ADUser -Identity {dn} -Properties lastLogonTimestamp, pwdLastSet, servicePrincipalName
+# Événements à rechercher : 4624 (ouverture de session) et 4768 (TGT) pour ce compte.
+# Puis : migrer ces usages vers des comptes nominatifs, renouveler le mot de passe (coffre-fort), superviser chaque connexion.
+"""
+        return manual_step(self.id, "Cesser l'usage courant du compte Administrator intégré", obj.distinguished_name or obj.name, body,
+                           risk="low", prerequisites=["Disposer de comptes d'administration nominatifs opérationnels."],
+                           explanation=[{"command": "Get-ADUser -Properties lastLogonTimestamp", "explanation": "Point de départ de l'enquête sur l'usage du compte."}])
+
+
+@register
+class PrivilegedNotProtectedUsers(Check):
+    id = "ADS-PRV-012"
+    title = "Comptes privilégiés hors du groupe Protected Users"
+    category = "privileged"
+    severity = "medium"
+    description = ("Comptes utilisateurs Tier 0 qui ne sont pas membres de Protected Users (ou groupe absent du domaine). "
+                   "Sont exclus : le compte Administrator intégré (compte de secours) et les comptes portant un SPN (comptes de service).")
+    technical_details = ("Protected Users (Windows Server 2012 R2+) interdit pour ses membres NTLM, DES/RC4, la délégation Kerberos et la mise en cache "
+                         "des identifiants, et limite la durée des TGT à 4 heures.")
+    risk = "Identifiants d'administrateurs réutilisables (hash NTLM, TGT longue durée, délégation) après compromission d'un poste."
+    business_risk = "Escalade vers le contrôle du domaine depuis un poste compromis."
+    detection = "Membre effectif Tier 0, objet utilisateur activé, RID ≠ 500, sans SPN, non membre effectif de Protected Users."
+    recommendation = "Ajouter les comptes d'administration à Protected Users après avoir vérifié leur compatibilité (Kerberos AES uniquement)."
+    references = [REF["protected_users"]]
+    requires = ("users", "privileged_groups")
+    collection_commands = [GROUP_CMD]
+    regression_risk = ("Moyen : plus d'authentification NTLM, de délégation ni de connexion hors ligne pour ces comptes ; "
+                       "un compte dont le mot de passe précède le niveau fonctionnel 2008 n'a pas de clé AES.")
+    validation_procedure = "Le compte apparaît parmi les membres effectifs de Protected Users."
+
+    def evaluate(self, ctx):
+        pu = ctx.groups_by_key.get("protected_users")
+        if pu is None:
+            obj = ObjectFinding(name=ctx.domain_name, object_type="domain", distinguished_name=ctx.domain.distinguished_name,
+                                attribute="Groupe Protected Users", current_value="absent",
+                                recommended_value="présent (émulateur PDC ≥ Windows Server 2012 R2)", details={"group_missing": True})
+            return CheckOutcome("fail", [obj], message="Le groupe Protected Users n'existe pas dans le domaine.")
+        members = {m.dn.lower() for m in pu.effective_members}
+        objs = []
+        seen = set()
+        for u in ctx.snapshot.users:
+            key = u.dn.lower()
+            if (key in seen or not u.enabled or sid_rid(u.sid) in (500, 502) or u.spns or key in members
+                    or not ctx.is_tier0(u.dn, u.sid)):
+                continue
+            seen.add(key)
+            objs.append(ObjectFinding(name=u.sam, object_type="user", distinguished_name=u.dn, sid=u.sid,
+                                      attribute=f"membre de {pu.name}", current_value="non membre", recommended_value="membre",
+                                      details={"group_dn": pu.dn, "group_name": pu.name,
+                                               "password_age_days": ctx.days_since(u.pwd_last_set),
+                                               "groups": [k for k, _ in ctx.tier0_member_paths.get(key, [])]}))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        if obj.details.get("group_missing"):
+            body = """
+# Le groupe Protected Users est créé lorsque le rôle d'émulateur PDC est porté par un DC Windows Server 2012 R2 ou plus récent.
+Get-ADDomain | Select-Object PDCEmulator, DomainMode
+Get-ADDomainController -Filter * | Select-Object HostName, OperatingSystem
+# Transférer le rôle PDC vers un DC récent : Move-ADDirectoryServerOperationMasterRole -Identity <DC> -OperationMasterRole PDCEmulator
+"""
+            return manual_step(self.id, "Créer le groupe Protected Users (transfert du rôle PDC)", ctx.domain_name, body, risk="medium",
+                               prerequisites=["Disposer d'un DC Windows Server 2012 R2 ou plus récent."],
+                               explanation=[{"command": "Get-ADDomain / Get-ADDomainController", "explanation": "Identifie le PDC actuel et les DC candidats."}])
+        g, m = q(obj.details["group_dn"], "dn"), q(obj.distinguished_name or "", "dn")
+        members = "@((Get-ADGroup -Server $Server -Identity $Group -Properties member).member)"
+        body = f"""
+$Group = {g}
+$Member = {m}
+$ADS.before = {members}
+Add-ADGroupMember -Server $Server -Identity $Group -Members $Member
+$ADS.after = {members}
+$ADS.compliant = ($ADS.after -contains $Member)
+"""
+        rollback = f"""
+$Group = {g}
+$Member = {m}
+Remove-ADGroupMember -Server $Server -Identity $Group -Members $Member -Confirm:$false
+$ADS.after = {members}
+$ADS.compliant = -not ($ADS.after -contains $Member)
+"""
+        verify = f"""
+$Group = {g}
+$Member = {m}
+$ADS.after = {members}
+$ADS.compliant = ($ADS.after -contains $Member)
+"""
+        prereq = ["Le titulaire doit se connecter uniquement en Kerberos (pas de NTLM, pas d'accès par adresse IP), sans délégation ni connexion hors ligne.",
+                  "Tester d'abord avec un compte d'administration non critique ; garder un compte de secours hors du groupe.",
+                  "La restriction s'applique à la prochaine ouverture de session (purger les tickets : klist purge).",
+                  "Si le mot de passe n'a pas été changé depuis le passage au niveau fonctionnel 2008, le compte n'a pas de clé AES : "
+                  "changer le mot de passe avant l'ajout."]
+        title = f"Ajouter {obj.name} au groupe Protected Users"
+        return RemediationStep(
+            title=title, risk="medium", prerequisites=prereq,
+            script=wrap("remediation", self.id, title, obj.details["group_dn"], body),
+            rollback_script=wrap("rollback", self.id, "Rollback: " + title, obj.details["group_dn"], rollback),
+            verification_script=wrap("verification", self.id, "Verify: " + title, obj.details["group_dn"], verify),
+            explanation=[{"command": "Add-ADGroupMember -Identity <Protected Users> -Members <compte>",
+                          "explanation": "Applique les protections d'identifiants de Protected Users au compte."},
+                         {"command": "Remove-ADGroupMember (rollback)", "explanation": "Le retour arrière retire le compte du groupe."}],
+            changes=[{"object": obj.details["group_dn"], "attribute": "member", "before": "(absent)", "after": obj.distinguished_name}])

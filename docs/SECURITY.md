@@ -64,6 +64,8 @@ pending ──approve──▶ approved ──execute(ACTION-id)──▶ runnin
 
 * **Aucun mot de passe AD n'est stocké** : le service s'exécute sous son identité Windows.
 * Le collecteur ne relève que la **présence** d'attributs sensibles (ex. `unixUserPassword`), jamais leur valeur ; pour les GPP, seul l'emplacement du `cpassword` est relevé, le mot de passe n'est ni déchiffré ni stocké.
+* Contenu des GPO : seuls `GptTmpl.inf` et `Machine\Registry.pol` sont relevés (paramètres de configuration, sans secret). Les fichiers de préférences contenant des `cpassword` ne sont jamais copiés.
+* ADCS : les certificats d'autorité sont décodés dans le collecteur (algorithme, taille de clé, expiration) ; le certificat brut n'est pas conservé.
 * Rapports : option de masquage des DN et SID ; export CSV protégé contre l'injection de formules.
 * En-têtes HTTP de sécurité sur l'API (`X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`) ; CSP restrictive (`default-src 'none'`) sur les rapports HTML téléchargés. La CSP de l'interface est à poser sur le reverse proxy en production.
 

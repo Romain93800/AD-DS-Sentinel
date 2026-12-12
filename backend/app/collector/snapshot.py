@@ -83,6 +83,13 @@ class HostRegistry(_M):
     LmCompatibilityLevel: int | None = None
     NoLMHash: int | None = None
     RestrictNTLMInDomain: int | None = None
+    # Anonymous access (Lsa / LanmanServer) - absent = OS default
+    RestrictAnonymous: int | None = None          # default 0
+    RestrictAnonymousSAM: int | None = None       # default 1
+    EveryoneIncludesAnonymous: int | None = None  # default 0
+    RestrictNullSessAccess: int | None = None     # default 1 (LanmanServer\Parameters)
+    # Netlogon\Parameters
+    RefusePasswordChange: int | None = None       # default 0
 
 
 class HostSmb(_M):
@@ -107,6 +114,7 @@ class DcHost(_M):
     registry: HostRegistry = Field(default_factory=HostRegistry)
     smb: HostSmb = Field(default_factory=HostSmb)
     spooler: HostService | None = None
+    webclient: HostService | None = None  # status 'Absent' when the service is not installed
     last_hotfix: HostHotfix | None = None
     ldap_unsigned_binds_24h: int | None = None
     ldap_simple_binds_no_ssl_24h: int | None = None
@@ -209,6 +217,8 @@ class Trust(_M):
     tgt_delegation: bool | None = None
     uses_aes_keys: bool | None = None
     trust_attributes: int | None = None
+    supported_enc_types: int | None = None  # msDS-SupportedEncryptionTypes of the trusted domain object
+    when_changed: datetime | None = None     # TDO whenChanged: the trust password rotates every 30 days
 
 
 class GpLink(_M):
@@ -250,6 +260,13 @@ class Gpo(_M):
     permissions: list[GpoPermission] = Field(default_factory=list)
 
 
+class GpoSettingsFiles(_M):
+    """Raw policy files of one GPO read from SYSVOL (base64). Parsed by app.engine.gpo_parse."""
+    gpo_id: str
+    gpttmpl: str | None = None               # Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf
+    machine_registry_pol: str | None = None  # Machine\Registry.pol
+
+
 class GppPassword(_M):
     gpo_id: str | None = None
     file: str
@@ -276,6 +293,39 @@ class ObjectAcl(_M):
     owner_sid: str | None = None
     owner: str | None = None
     aces: list[Ace] = Field(default_factory=list)
+
+
+class CaCertificate(_M):
+    subject: str | None = None
+    thumbprint: str | None = None
+    signature_algorithm: str | None = None   # friendly name, e.g. sha256RSA
+    signature_oid: str | None = None
+    key_algorithm: str | None = None         # e.g. RSA, ECC
+    key_size: int | None = None
+    not_after: datetime | None = None
+
+
+class CertificateAuthority(_M):
+    """Enterprise CA (pKIEnrollmentService object)."""
+    name: str
+    dn: str
+    dns_hostname: str | None = None
+    templates: list[str] = Field(default_factory=list)   # published template names (certificateTemplates)
+    certificates: list[CaCertificate] = Field(default_factory=list)
+
+
+class CertTemplate(_M):
+    name: str
+    display_name: str | None = None
+    dn: str
+    schema_version: int | None = None
+    name_flag: int | None = None          # msPKI-Certificate-Name-Flag
+    enrollment_flag: int | None = None    # msPKI-Enrollment-Flag
+    ra_signature: int | None = None       # msPKI-RA-Signature (authorized signatures required)
+    ekus: list[str] = Field(default_factory=list)                  # pKIExtendedKeyUsage
+    application_policies: list[str] = Field(default_factory=list)  # msPKI-Certificate-Application-Policy
+    published_by: list[str] = Field(default_factory=list)          # CA names publishing the template
+    acl: ObjectAcl | None = None
 
 
 class Site(_M):
@@ -321,8 +371,11 @@ class Snapshot(_M):
     trusts: list[Trust] = Field(default_factory=list)
     ous: list[OrganizationalUnit] = Field(default_factory=list)
     gpos: list[Gpo] = Field(default_factory=list)
+    gpo_settings: list[GpoSettingsFiles] = Field(default_factory=list)
     gpp_passwords: list[GppPassword] = Field(default_factory=list)
     acls: list[ObjectAcl] = Field(default_factory=list)
+    cert_authorities: list[CertificateAuthority] = Field(default_factory=list)
+    cert_templates: list[CertTemplate] = Field(default_factory=list)
     sites: list[Site] = Field(default_factory=list)
     subnets: list[Subnet] = Field(default_factory=list)
     replication_failures: list[ReplicationFailure] = Field(default_factory=list)
@@ -346,4 +399,6 @@ class Snapshot(_M):
             "sites": len(self.sites),
             "subnets": len(self.subnets),
             "privileged_groups": len(self.privileged_groups),
+            "cert_authorities": len(self.cert_authorities),
+            "cert_templates": len(self.cert_templates),
         }

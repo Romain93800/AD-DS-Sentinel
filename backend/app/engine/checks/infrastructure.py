@@ -4,13 +4,13 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-from ...powershell.literals import is_valid, q
+from ...powershell.literals import comment_safe, is_valid, q
 from ...powershell.templates import wrap
 from ..base import Check, CheckOutcome, ObjectFinding, RemediationStep
 from ..registry import register
 from . import computer_obj, fmt_days
-from ._common import REF, manual_step
-from .ldap_auth import HOST_CMD, dc_obj
+from ._common import REF, dc_registry_step, disable_account_step, manual_step
+from .ldap_auth import HOST_CMD, _hosts, _outcome, dc_obj
 
 # Windows Server end of extended support, by build number (Microsoft Lifecycle)
 SERVER_EOS = {
@@ -555,3 +555,444 @@ Get-ADReplicationSite -Filter * | Select-Object Name
         return manual_step(self.id, f"Associer le sous-réseau {obj.name} à un site", obj.name, body, risk="low",
                            prerequisites=["Connaître la localisation physique du sous-réseau."],
                            explanation=[{"command": "Set-ADReplicationSubnet -Site", "explanation": "Rattache le sous-réseau au site choisi."}])
+
+
+# --------------------------------------------------------------------------- stale computer objects
+COMPUTER_CMD = "Get-ADComputer -Filter * -Properties userAccountControl,lastLogonTimestamp,pwdLastSet,operatingSystem"
+DC_PASSWORD_MAX_AGE_DAYS = 45   # a DC changes its machine password every 30 days by default
+DC_INACTIVE_DAYS = 45
+
+
+def _is_dc_computer(ctx, c) -> bool:
+    return c.dn.lower() in ctx.dc_computer_dns
+
+
+@register
+class InactiveComputers(Check):
+    id = "ADS-INF-012"
+    title = "Comptes ordinateurs actifs inutilisés"
+    category = "infrastructure"
+    severity = "low"
+    description = "Comptes ordinateurs activés (hors DC) sans connexion au domaine depuis plus de « inactive_days » jours."
+    technical_details = ("lastLogonTimestamp (précision ± 14 jours). Un ordinateur membre se connecte au domaine au démarrage et "
+                         "renouvelle son mot de passe tous les 30 jours : une longue inactivité indique une machine retirée.")
+    risk = "Comptes machine réutilisables (mot de passe ancien), délégations et ACL obsolètes, inventaire faussé."
+    business_risk = "Hygiène de l'annuaire, surface d'attaque inutile."
+    detection = "Ordinateur activé, non DC, lastLogonTimestamp antérieur au seuil (ou jamais connecté)."
+    recommendation = "Désactiver les comptes, les déplacer en OU de quarantaine, puis les supprimer après un délai de grâce."
+    references = [{"title": "Stale computer accounts - Active Directory hygiene (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/services-hub/unified/health/remediation-steps-ad/regularly-check-for-and-remove-inactive-user-accounts-in-active-directory"}]
+    requires = ("computers",)
+    collection_commands = [COMPUTER_CMD]
+    prerequisites = ["Vérifier dans l'inventaire (CMDB, console de gestion de parc) que la machine est retirée."]
+    regression_risk = "Faible : une machine encore utilisée ne pourra plus s'authentifier (réactivation immédiate possible)."
+    validation_procedure = "Le bit ACCOUNTDISABLE (0x2) est positionné."
+
+    def evaluate(self, ctx):
+        limit = ctx.settings["inactive_days"]
+        objs = []
+        for c in ctx.snapshot.computers:
+            if not c.enabled or _is_dc_computer(ctx, c):
+                continue
+            last = ctx.days_since(c.last_logon)
+            if last is None or last > limit:
+                objs.append(computer_obj(c, "lastLogonTimestamp", c.last_logon or "jamais", f"connexion < {limit} jours ou compte désactivé",
+                                         inactive_for=fmt_days(last)))
+        return CheckOutcome("fail" if objs else "pass", objs, evidence={"threshold_days": limit})
+
+    def remediation(self, obj, ctx):
+        return disable_account_step(self.id, obj, risk="low", prerequisites=list(self.prerequisites),
+                                    why="Désactive le compte ordinateur : la machine ne peut plus s'authentifier au domaine (réversible).")
+
+
+@register
+class StaleComputerPasswords(Check):
+    id = "ADS-INF-013"
+    title = "Ordinateurs actifs ne renouvelant plus leur mot de passe machine"
+    category = "infrastructure"
+    severity = "low"
+    description = ("Ordinateurs connectés récemment dont le mot de passe machine n'a pas changé depuis "
+                   "« computer_password_max_age_days » jours (renouvellement automatique tous les 30 jours par défaut).")
+    technical_details = ("Un mot de passe machine figé résulte en général de la stratégie « Membre de domaine : désactiver les modifications "
+                         "de mot de passe du compte ordinateur », d'une image clonée ou d'un appareil non Windows. Le secret ne change plus : "
+                         "un hash volé reste exploitable (silver ticket) indéfiniment.")
+    risk = "Réutilisation durable d'un secret machine volé (tickets de service forgés, accès au poste)."
+    business_risk = "Persistance d'un attaquant sur les serveurs et postes concernés."
+    detection = "Ordinateur activé, non DC, connecté depuis moins de « inactive_days » jours, pwdLastSet antérieur au seuil."
+    recommendation = ("Rechercher la GPO DisablePasswordChange ou l'origine du blocage, puis forcer le renouvellement sur la machine "
+                      "(Reset-ComputerMachinePassword).")
+    references = [{"title": "Domain member: Maximum machine account password age (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/previous-versions/windows/it-pro/windows-10/security/threat-protection/security-policy-settings/domain-member-maximum-machine-account-password-age"}]
+    requires = ("computers",)
+    collection_commands = [COMPUTER_CMD]
+    regression_risk = "Faible : le renouvellement est transparent pour une machine Windows membre."
+    validation_procedure = "pwdLastSet récent sur le compte ordinateur."
+
+    def evaluate(self, ctx):
+        limit, active = ctx.settings["computer_password_max_age_days"], ctx.settings["inactive_days"]
+        objs = []
+        for c in ctx.snapshot.computers:
+            if not c.enabled or _is_dc_computer(ctx, c):
+                continue
+            last, age = ctx.days_since(c.last_logon), ctx.days_since(c.pwd_last_set)
+            if last is not None and last <= active and age is not None and age > limit:
+                objs.append(computer_obj(c, "pwdLastSet", c.pwd_last_set, f"< {limit} jours", password_age=fmt_days(age)))
+        return CheckOutcome("fail" if objs else "pass", objs, evidence={"threshold_days": limit})
+
+    def remediation(self, obj, ctx):
+        host = obj.name
+        body = f"""
+# Sur la machine {comment_safe(obj.name)} (session administrateur local) :
+# 1. Vérifier qu'aucune stratégie ne bloque le renouvellement (valeur attendue : 0 ou absente)
+Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Netlogon\\Parameters' -Name DisablePasswordChange -ErrorAction SilentlyContinue
+# 2. Forcer le renouvellement du mot de passe machine
+Reset-ComputerMachinePassword
+"""
+        return manual_step(self.id, f"Renouveler le mot de passe machine de {host}", obj.distinguished_name or obj.name, body,
+                           risk="low", modules=(),
+                           prerequisites=["Exécuter sur la machine concernée, avec un compte administrateur local, DC joignable."],
+                           explanation=[{"command": "Get-ItemProperty ... DisablePasswordChange", "explanation": "Détecte le blocage par stratégie."},
+                                        {"command": "Reset-ComputerMachinePassword", "explanation": "Change immédiatement le secret partagé avec le domaine."}])
+
+
+@register
+class StaleDcPasswords(Check):
+    id = "ADS-INF-014"
+    title = "Contrôleurs de domaine ne renouvelant plus leur mot de passe machine"
+    category = "infrastructure"
+    severity = "medium"
+    description = f"Comptes de DC dont le mot de passe machine n'a pas changé depuis plus de {DC_PASSWORD_MAX_AGE_DAYS} jours."
+    technical_details = ("Un DC renouvelle son mot de passe tous les 30 jours. Au-delà de 45 jours, le renouvellement est bloqué "
+                         "(stratégie, réplication en échec, DC restauré) : le hash du compte DC reste valide, ce qui permet de forger "
+                         "des tickets de service pour ce DC.")
+    risk = "Persistance via le secret d'un DC (silver ticket sur LDAP/CIFS du DC, DCSync)."
+    business_risk = "Compromission durable du domaine."
+    detection = f"Compte de DC activé avec pwdLastSet antérieur à {DC_PASSWORD_MAX_AGE_DAYS} jours."
+    recommendation = "Rechercher la cause (réplication, DisablePasswordChange, RefusePasswordChange) puis forcer le renouvellement sur le DC."
+    references = [{"title": "Machine account password process (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/troubleshoot/windows-server/windows-security/machine-account-password-process"}]
+    requires = ("computers",)
+    collection_commands = [COMPUTER_CMD]
+    regression_risk = "Faible."
+    validation_procedure = "pwdLastSet du compte DC inférieur à 30 jours après correction."
+
+    def evaluate(self, ctx):
+        objs = []
+        for c in ctx.snapshot.computers:
+            if c.enabled and _is_dc_computer(ctx, c):
+                age = ctx.days_since(c.pwd_last_set)
+                if age is not None and age > DC_PASSWORD_MAX_AGE_DAYS:
+                    objs.append(computer_obj(c, "pwdLastSet", c.pwd_last_set, f"< {DC_PASSWORD_MAX_AGE_DAYS} jours", password_age=fmt_days(age)))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        body = f"""
+# Sur le DC {comment_safe(obj.name)} :
+Get-ADReplicationPartnerMetadata -Target $env:COMPUTERNAME | Select-Object Partner, LastReplicationSuccess, LastReplicationResult
+Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Netlogon\\Parameters' -Name DisablePasswordChange -ErrorAction SilentlyContinue
+# Si la réplication est saine, forcer le renouvellement en désignant un autre DC :
+# Reset-ComputerMachinePassword -Server <autre DC>
+"""
+        return manual_step(self.id, f"Rétablir le renouvellement du mot de passe du DC {obj.name}", obj.distinguished_name or obj.name, body,
+                           risk="medium", prerequisites=["Réplication fonctionnelle avec au moins un autre DC."],
+                           explanation=[{"command": "Get-ADReplicationPartnerMetadata", "explanation": "Vérifie l'état de la réplication du DC."},
+                                        {"command": "Reset-ComputerMachinePassword -Server <autre DC> (commenté)", "explanation": "Renouvellement à lancer après diagnostic."}])
+
+
+@register
+class InactiveDcObjects(Check):
+    id = "ADS-INF-015"
+    title = "Objets de contrôleurs de domaine inactifs"
+    category = "infrastructure"
+    severity = "medium"
+    description = f"Comptes de DC (SERVER_TRUST_ACCOUNT) sans connexion depuis plus de {DC_INACTIVE_DAYS} jours."
+    technical_details = ("Un DC actif met à jour lastLogonTimestamp en continu. Un objet DC inactif correspond en général à un DC retiré sans "
+                         "nettoyage des métadonnées : il conserve ses droits de réplication et peut perturber la réplication et le DNS.")
+    risk = "Réplication en erreur, objets Tier 0 orphelins (compte machine DC réactivable)."
+    business_risk = "Disponibilité et intégrité de l'annuaire."
+    detection = f"Ordinateur DC (UAC 0x2000 ou groupe principal 516/521) avec lastLogonTimestamp antérieur à {DC_INACTIVE_DAYS} jours."
+    recommendation = "Vérifier que le DC est définitivement retiré, puis nettoyer ses métadonnées (ntdsutil / Utilisateurs et ordinateurs AD)."
+    references = [{"title": "Clean up AD DS server metadata (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/windows-server/identity/ad-ds/deploy/ad-ds-metadata-cleanup"}]
+    requires = ("computers",)
+    collection_commands = [COMPUTER_CMD]
+    regression_risk = "Élevé si le DC est en réalité en service (erreur de lastLogonTimestamp improbable mais à vérifier)."
+    validation_procedure = "Le DC n'apparaît plus dans Get-ADDomainController ni parmi les comptes ordinateurs."
+
+    def evaluate(self, ctx):
+        objs = []
+        for c in ctx.snapshot.computers:
+            if c.enabled and _is_dc_computer(ctx, c):
+                last = ctx.days_since(c.last_logon)
+                if last is None or last > DC_INACTIVE_DAYS:
+                    objs.append(computer_obj(c, "lastLogonTimestamp", c.last_logon or "jamais", f"< {DC_INACTIVE_DAYS} jours",
+                                             inactive_for=fmt_days(last)))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        body = f"""
+# Confirmer que le DC {comment_safe(obj.name)} est hors service :
+Get-ADDomainController -Filter * | Select-Object Name, HostName, Site, IsGlobalCatalog
+Test-Connection -ComputerName {q(obj.name, 'hostname')} -Count 2 -ErrorAction SilentlyContinue
+# Nettoyage des métadonnées (opération irréversible) : Utilisateurs et ordinateurs AD > supprimer l'objet DC,
+# ou ntdsutil "metadata cleanup", puis supprimer l'objet serveur dans Sites et services.
+"""
+        return manual_step(self.id, f"Nettoyer les métadonnées du DC retiré {obj.name}", obj.distinguished_name or obj.name, body,
+                           risk="high", prerequisites=["Rôles FSMO et catalogue global transférés ailleurs.", "Sauvegarde système de l'annuaire récente."],
+                           explanation=[{"command": "Get-ADDomainController / Test-Connection", "explanation": "Vérifie que le DC n'est plus en service."}])
+
+
+@register
+class SingleDomainController(Check):
+    id = "ADS-INF-016"
+    title = "Un seul contrôleur de domaine"
+    category = "infrastructure"
+    severity = "medium"
+    description = "Le domaine ne dispose que d'un contrôleur de domaine."
+    technical_details = "Sans second DC, aucune redondance : la perte du DC arrête l'authentification, et la restauration dépend entièrement des sauvegardes."
+    risk = "Indisponibilité totale de l'annuaire en cas de panne, de rançongiciel ou de corruption."
+    business_risk = "Arrêt de l'activité (authentification, GPO, DNS)."
+    detection = "Nombre de contrôleurs de domaine retournés par Get-ADDomainController = 1."
+    recommendation = "Promouvoir au moins un second DC (idéalement sur un autre hôte physique ou site)."
+    references = [{"title": "Install a replica Windows Server domain controller (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/windows-server/identity/ad-ds/deploy/install-a-replica-windows-server-2012-domain-controller-in-an-existing-domain--level-200-"}]
+    requires = ("domain_controllers",)
+    collection_commands = ["Get-ADDomainController -Filter *"]
+    regression_risk = "Aucun."
+    validation_procedure = "Au moins deux DC retournés par Get-ADDomainController -Filter *."
+
+    def evaluate(self, ctx):
+        dcs = ctx.snapshot.domain_controllers
+        if len(dcs) == 1:
+            dc = dcs[0]
+            return CheckOutcome("fail", [ObjectFinding(name=ctx.domain_name, object_type="domain", distinguished_name=ctx.domain.distinguished_name,
+                                                       attribute="nombre de contrôleurs de domaine", current_value=1, recommended_value="≥ 2",
+                                                       details={"dc": dc.hostname})])
+        return CheckOutcome("pass", evidence={"domain_controllers": len(dcs)})
+
+    def remediation(self, obj, ctx):
+        dom = q(ctx.domain_name, "domain")
+        body = f"""
+# Sur un serveur membre destiné à devenir DC (après installation du rôle) :
+Install-WindowsFeature -Name AD-Domain-Services -IncludeManagementTools
+Install-ADDSDomainController -DomainName {dom} -InstallDns -Credential (Get-Credential)
+"""
+        return manual_step(self.id, "Promouvoir un second contrôleur de domaine", ctx.domain_name, body, risk="medium", modules=(),
+                           prerequisites=["Serveur dédié, à jour, sur un hôte distinct du DC existant."],
+                           explanation=[{"command": "Install-ADDSDomainController", "explanation": "Ajoute un DC réplica au domaine existant."}])
+
+
+# --------------------------------------------------------------------------- trusts
+TRUST_CMD = "Get-ADTrust -Filter * -Properties whenChanged, msDS-SupportedEncryptionTypes"
+TRUST_ENABLE_TGT_DELEGATION = 0x800   # TRUST_ATTRIBUTE_CROSS_ORGANIZATION_ENABLE_TGT_DELEGATION (MS-ADTS trustAttributes)
+TRUST_INACTIVE_DAYS = 90              # the trust password rotates every 30 days
+
+
+def _trust_obj(t, attribute, current, recommended, **details) -> ObjectFinding:
+    return ObjectFinding(name=t.name, object_type="trust", attribute=attribute, current_value=current, recommended_value=recommended,
+                         details={"target": t.target or t.name, "direction": t.direction, "trust_type": t.trust_type, **details})
+
+
+def _external_trusts(ctx):
+    return [t for t in ctx.snapshot.trusts if not t.intra_forest]
+
+
+@register
+class DownlevelTrusts(Check):
+    id = "ADS-INF-017"
+    title = "Approbations de niveau inférieur (Windows NT)"
+    category = "infrastructure"
+    severity = "medium"
+    description = "Relations d'approbation de type « Downlevel » (domaine NT4 ou approbation créée en mode NetBIOS)."
+    technical_details = "Une approbation Downlevel s'appuie sur NTLM et NetBIOS : ni Kerberos, ni AES, ni authentification sélective moderne."
+    risk = "Authentification NTLM relayable au travers de l'approbation, chiffrement faible."
+    business_risk = "La sécurité du domaine dépend d'un environnement obsolète."
+    detection = "TrustType = Downlevel."
+    recommendation = "Supprimer l'approbation si elle est inutile, ou la recréer en approbation Uplevel (DNS) vers un domaine supporté."
+    references = [REF["sid_filtering"]]
+    requires = ("trusts",)
+    collection_commands = [TRUST_CMD]
+    regression_risk = "Moyen : accès inter-domaines interrompus le temps de recréer l'approbation."
+    validation_procedure = "Aucune approbation de type Downlevel."
+
+    def evaluate(self, ctx):
+        objs = [_trust_obj(t, "TrustType", t.trust_type, "Uplevel") for t in ctx.snapshot.trusts if (t.trust_type or "").lower() == "downlevel"]
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        target = q(str(obj.details["target"]), "domain")
+        body = f"""
+Get-ADTrust -Identity {target} | Select-Object Name, Direction, TrustType, TrustAttributes
+# Vérifier l'usage de l'approbation, puis la supprimer (Domaines et approbations AD) ou la recréer en mode DNS (Uplevel) :
+# netdom trust <domaine local> /domain:<domaine distant> /remove
+"""
+        return manual_step(self.id, f"Supprimer ou recréer l'approbation {obj.name}", obj.name, body, risk="medium",
+                           prerequisites=["Recenser les accès qui transitent par cette approbation."],
+                           explanation=[{"command": "Get-ADTrust", "explanation": "Affiche les caractéristiques de l'approbation avant décision."}])
+
+
+@register
+class TrustTgtDelegation(Check):
+    id = "ADS-INF-018"
+    title = "Approbation autorisant la délégation de TGT"
+    category = "infrastructure"
+    severity = "high"
+    description = "Approbation inter-organisations portant l'attribut TRUST_ATTRIBUTE_CROSS_ORGANIZATION_ENABLE_TGT_DELEGATION (0x800)."
+    technical_details = ("Depuis les mises à jour de 2019 (KB4490425), la délégation de TGT au travers d'une approbation de forêt est bloquée par défaut. "
+                         "Le bit 0x800 la réautorise : un serveur à délégation non contrainte de l'autre forêt reçoit les TGT des utilisateurs locaux.")
+    risk = "Vol de TGT d'administrateurs locaux par un serveur compromis de la forêt approuvée (coercition + délégation non contrainte)."
+    business_risk = "Compromission du domaine depuis une forêt tierce."
+    detection = "Approbation hors forêt avec trustAttributes & 0x800 ≠ 0."
+    recommendation = "Désactiver la délégation de TGT sur l'approbation (netdom trust ... /EnableTGTDelegation:No)."
+    references = [{"title": "MS-ADTS trustAttributes (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/openspecs/windows_protocols/ms-adts/e9a2d23c-c31e-4a6f-88a0-6646fdb51a3c"}]
+    requires = ("trusts",)
+    collection_commands = [TRUST_CMD]
+    regression_risk = "Moyen : les applications inter-forêts reposant sur la délégation non contrainte cesseront de fonctionner (passer à la délégation contrainte/RBCD)."
+    validation_procedure = "trustAttributes & 0x800 = 0."
+
+    def evaluate(self, ctx):
+        objs = [_trust_obj(t, "trustAttributes", f"0x{t.trust_attributes:X} (ENABLE_TGT_DELEGATION)", "bit 0x800 absent",
+                           trust_attributes=t.trust_attributes)
+                for t in _external_trusts(ctx) if t.trust_attributes is not None and t.trust_attributes & TRUST_ENABLE_TGT_DELEGATION]
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        q(ctx.domain_name, "domain")
+        target = str(obj.details["target"])
+        target_q = q(target, "domain")
+        body = f"""
+netdom trust {ctx.domain_name} /domain:{target} /EnableTGTDelegation:No
+Get-ADTrust -Identity {target_q} -Properties trustAttributes | Select-Object Name, trustAttributes
+"""
+        return manual_step(self.id, f"Désactiver la délégation de TGT sur l'approbation {obj.name}", obj.name, body, risk="medium",
+                           prerequisites=["Identifier les applications inter-forêts utilisant la délégation non contrainte."],
+                           explanation=[{"command": "netdom trust ... /EnableTGTDelegation:No", "explanation": "Retire l'autorisation de délégation des TGT au travers de l'approbation."}])
+
+
+@register
+class TrustWithoutAes(Check):
+    id = "ADS-INF-019"
+    title = "Approbations n'utilisant pas AES"
+    category = "infrastructure"
+    severity = "medium"
+    description = "Approbations externes ou de forêt dont l'objet n'annonce pas la prise en charge d'AES (RC4 par défaut)."
+    technical_details = ("msDS-SupportedEncryptionTypes de l'objet d'approbation (TDO) : sans les bits AES128 (0x8) / AES256 (0x10), "
+                         "les tickets de référence inter-domaines sont chiffrés en RC4 (clé dérivée d'un secret partagé ancien).")
+    risk = "Tickets inter-domaines en RC4, plus exposés au cassage et aux attaques de forge."
+    business_risk = "Affaiblissement de la sécurité des échanges avec les domaines partenaires."
+    detection = "Approbation hors forêt avec msDS-SupportedEncryptionTypes absent ou sans bit 0x8/0x10."
+    recommendation = "Activer « L'autre domaine prend en charge le chiffrement AES Kerberos » des deux côtés de l'approbation."
+    references = [{"title": "Kerberos encryption types for trusts (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/troubleshoot/windows-server/windows-security/unsupported-etype-error-accessing-trusted-domain"}]
+    requires = ("trusts",)
+    collection_commands = [TRUST_CMD]
+    regression_risk = "Faible si les DC des deux côtés sont au moins Windows Server 2008."
+    validation_procedure = "msDS-SupportedEncryptionTypes du TDO contient 0x18."
+
+    def evaluate(self, ctx):
+        objs, unknown = [], []
+        for t in _external_trusts(ctx):
+            if "supported_enc_types" not in t.model_fields_set:
+                unknown.append(t.name)  # snapshot from an older collector
+                continue
+            v = t.supported_enc_types
+            if not v or not (v & 0x18):
+                objs.append(_trust_obj(t, "msDS-SupportedEncryptionTypes", "absent (RC4)" if not v else f"0x{v:X}", "0x18 (AES128 + AES256)"))
+        if unknown and not objs and len(unknown) == len(_external_trusts(ctx)):
+            return CheckOutcome("not_evaluated", message="Types de chiffrement des approbations non collectés (collecteur antérieur).")
+        return CheckOutcome("fail" if objs else "pass", objs, evidence={"not_evaluated": unknown})
+
+    def remediation(self, obj, ctx):
+        target = str(obj.details["target"])
+        target_q = q(target, "domain")
+        body = f"""
+# Des deux côtés de l'approbation (administrateur de chaque domaine) :
+ksetup /setenctypeattr {target} AES128-CTS-HMAC-SHA1-96 AES256-CTS-HMAC-SHA1-96
+Get-ADTrust -Identity {target_q} -Properties msDS-SupportedEncryptionTypes | Select-Object Name, msDS-SupportedEncryptionTypes
+# Équivalent graphique : Domaines et approbations AD > Propriétés de l'approbation > « L'autre domaine prend en charge le chiffrement AES Kerberos ».
+"""
+        return manual_step(self.id, f"Activer AES sur l'approbation {obj.name}", obj.name, body, risk="low",
+                           prerequisites=["Coordonner la modification avec les administrateurs du domaine distant."],
+                           explanation=[{"command": "ksetup /setenctypeattr", "explanation": "Déclare les types de chiffrement AES pris en charge pour l'approbation."}])
+
+
+@register
+class InactiveTrusts(Check):
+    id = "ADS-INF-020"
+    title = "Approbations probablement inactives"
+    category = "infrastructure"
+    severity = "low"
+    description = f"Objets d'approbation non modifiés depuis plus de {TRUST_INACTIVE_DAYS} jours (le mot de passe d'approbation change tous les 30 jours)."
+    technical_details = ("Le secret d'une approbation active est renouvelé tous les 30 jours, ce qui met à jour l'objet d'approbation (TDO). "
+                         "Un TDO inchangé depuis longtemps indique un domaine distant disparu ou injoignable.")
+    risk = "Approbation orpheline : si le nom du domaine distant est réutilisé ou usurpé, elle redevient exploitable."
+    business_risk = "Hygiène des relations inter-domaines."
+    detection = f"whenChanged du TDO antérieur à {TRUST_INACTIVE_DAYS} jours."
+    recommendation = "Vérifier l'approbation (netdom trust /verify) et la supprimer si le domaine distant n'existe plus."
+    references = [REF["sid_filtering"]]
+    requires = ("trusts",)
+    collection_commands = [TRUST_CMD]
+    regression_risk = "Faible si le domaine distant est bien retiré."
+    validation_procedure = "Approbation supprimée ou vérifiée avec succès (whenChanged récent)."
+
+    def evaluate(self, ctx):
+        objs = []
+        for t in _external_trusts(ctx):
+            age = ctx.days_since(t.when_changed)
+            if age is not None and age > TRUST_INACTIVE_DAYS:
+                objs.append(_trust_obj(t, "whenChanged", t.when_changed, f"< {TRUST_INACTIVE_DAYS} jours", age=fmt_days(age)))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        target = str(obj.details["target"])
+        q(target, "domain")
+        q(ctx.domain_name, "domain")
+        body = f"""
+netdom trust {ctx.domain_name} /domain:{target} /verify
+# Si le domaine distant n'existe plus : supprimer l'approbation (Domaines et approbations AD) ou
+# netdom trust {ctx.domain_name} /domain:{target} /remove
+"""
+        return manual_step(self.id, f"Vérifier ou supprimer l'approbation {obj.name}", obj.name, body, risk="low", modules=(),
+                           prerequisites=["Confirmer avec les responsables du domaine distant."],
+                           explanation=[{"command": "netdom trust /verify", "explanation": "Teste le canal sécurisé de l'approbation."}])
+
+
+@register
+class DcRefusePasswordChange(Check):
+    id = "ADS-INF-021"
+    title = "Contrôleurs de domaine refusant les changements de mot de passe machine"
+    category = "infrastructure"
+    severity = "medium"
+    description = "La valeur RefusePasswordChange = 1 est définie sur un DC : il refuse que les ordinateurs renouvellent leur mot de passe."
+    technical_details = (r"HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters\RefusePasswordChange (défaut 0), "
+                         "équivalent de la stratégie « Contrôleur de domaine : refuser les modifications de mot de passe du compte ordinateur ».")
+    risk = "Les mots de passe machine ne sont plus renouvelés : un secret volé reste valide indéfiniment."
+    business_risk = "Persistance d'un attaquant sur les postes et serveurs."
+    detection = "RefusePasswordChange = 1 sur un DC joignable."
+    recommendation = "Remettre la valeur à 0 (ou la supprimer) via la GPO des contrôleurs de domaine."
+    references = [{"title": "Domain controller: Refuse machine account password changes (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/previous-versions/windows/it-pro/windows-10/security/threat-protection/security-policy-settings/domain-controller-refuse-machine-account-password-changes"}]
+    requires = ("domain_controllers",)
+    collection_commands = [HOST_CMD.replace("Get-SmbServerConfiguration", r"HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters; Get-SmbServerConfiguration")]
+    regression_risk = "Faible."
+    validation_procedure = "RefusePasswordChange absent ou égal à 0."
+
+    def evaluate(self, ctx):
+        evaluated, unknown = _hosts(ctx)
+        objs = []
+        for dc in evaluated:
+            if not dc.host.registry_ok:
+                unknown.append(dc.name)
+                continue
+            v = dc.host.registry.RefusePasswordChange
+            if v == 1:
+                objs.append(dc_obj(dc, "RefusePasswordChange", v, 0, raw_value=v))
+        return _outcome(objs, [d for d in evaluated if d.name not in unknown], unknown)
+
+    def remediation(self, obj, ctx):
+        return dc_registry_step(self.id, dc_host=obj.details["hostname"], key=r"HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters",
+                                value_name="RefusePasswordChange", value=0, title=f"Autoriser le renouvellement des mots de passe machine sur {obj.name}",
+                                risk="low", prerequisites=[], current=obj.details.get("raw_value"),
+                                gpo_setting="Contrôleur de domaine : refuser les modifications de mot de passe du compte ordinateur = Désactivé",
+                                why="Positionne RefusePasswordChange = 0 : le DC accepte à nouveau les renouvellements de mot de passe machine.")

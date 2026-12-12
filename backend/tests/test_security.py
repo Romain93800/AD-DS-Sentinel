@@ -101,7 +101,8 @@ REAL_CMDLETS = {
     "Get-DnsServerZone", "Set-DnsServerPrimaryZone", "ConvertTo-DnsServerPrimaryZone", "Get-ADReplicationSite",
     "Set-ADReplicationSubnet", "Select-String", "Get-ADGroupMember", "New-ADServiceAccount", "Install-ADServiceAccount",
     "Get-ADDomain", "Get-Content", "ConvertFrom-Json", "ConvertTo-Json", "Select-Object", "Where-Object", "ForEach-Object",
-    "Sort-Object", "New-Object", "Set-StrictMode", "Get-Acl", "Out-Null", "Get-Credential", "New-KrbtgtKeys",  # Microsoft script (github.com/microsoft/New-KrbtgtKeys.ps1)
+    "Sort-Object", "New-Object", "Set-StrictMode", "Get-Acl", "Out-Null", "Get-Credential", "New-KrbtgtKeys", "Remove-ADObject", "Reset-ComputerMachinePassword", "Test-Connection",
+    "Get-GPOReport", "New-GPO", "Set-GPRegistryValue", "New-GPLink",  # Microsoft script (github.com/microsoft/New-KrbtgtKeys.ps1)
    
 }
 
@@ -115,7 +116,10 @@ def test_all_generated_remediations_use_known_cmdlets_and_conventions():
         for script in filter(None, (step.script, step.rollback_script, step.verification_script)):
             assert "ADS-RESULT:" in script, check_id
             assert "$ErrorActionPreference = 'Stop'" in script, check_id
-            used = set(re.findall(r"(?<![\w-])([A-Z][a-z]+-[A-Z][A-Za-z]+)\b", script))
+            code = re.sub(r"<#.*?#>", "", script, flags=re.S)  # comment blocks are never executed
+            code = "\n".join(line for line in code.splitlines() if not line.lstrip().startswith("#"))
+            code = re.sub(r"'(?:[^']|'')*'", "''", code)  # single-quoted literals (DN, names) are data, not commands
+            used = set(re.findall(r"(?<![\w-])([A-Z][a-z]+-[A-Z][A-Za-z]+)\b", code))
             unknown = used - REAL_CMDLETS
             assert not unknown, f"{check_id}: cmdlets non référencés {unknown}"
         if step.executable:

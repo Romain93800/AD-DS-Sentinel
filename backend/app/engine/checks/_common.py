@@ -253,3 +253,63 @@ def manual_step(check_id: str, title: str, target: str, body: str, *, risk: Seve
         title=title, risk=risk, executable=False, prerequisites=prerequisites, explanation=explanation,
         script=wrap("procédure manuelle", check_id, title, target, body, modules=modules),
     )
+
+
+def dsheuristics_fixed(value: str, position: int, char: str = "0") -> str:
+    """Return dSHeuristics with the 1-based ``position`` set to ``char``.
+
+    MS-ADTS 6.1.1.2.4.1.2: positions 10, 20 and 30 must hold '1', '2', '3' when the string reaches
+    that length; the string is only shortened by truncation. Setting a character to '0' inside the
+    existing string never changes its length, so those markers stay as they were.
+    """
+    if position > len(value):
+        return value
+    return value[:position - 1] + char + value[position:]
+
+
+def dsheuristics_step(check_id: str, obj: ObjectFinding, *, position: int, title: str, why: str,
+                      risk: Severity, prerequisites: list[str]) -> RemediationStep | None:
+    """Reset one dSHeuristics character to '0' on CN=Directory Service (forest-wide)."""
+    if not obj.distinguished_name:
+        return None
+    dn = q(obj.distinguished_name, "dn")
+    old = str(obj.current_value)
+    new = dsheuristics_fixed(old, position)
+    old_q, new_q = q(old, "dsheuristics"), q(new, "dsheuristics")
+    cap = "(Get-ADObject -Server $Server -Identity $Identity -Properties dSHeuristics).dSHeuristics"
+    change = ("Set-ADObject -Server $Server -Identity $Identity -Clear dSHeuristics" if set(new) <= {"0"}
+              else f"Set-ADObject -Server $Server -Identity $Identity -Replace @{{ dSHeuristics = {new_q} }}")
+    ok = f"(-not $ADS.after) -or ($ADS.after.Length -lt {position}) -or ($ADS.after[{position - 1}] -eq '0')"
+    body = f"""
+$Identity = {dn}
+$ADS.before = {cap}
+if ($ADS.before -ne {old_q}) {{ throw 'dSHeuristics a changé depuis la collecte : relancer un audit avant correction.' }}
+{change}
+$ADS.after = {cap}
+$ADS.compliant = {ok}
+"""
+    rollback = f"""
+$Identity = {dn}
+Set-ADObject -Server $Server -Identity $Identity -Replace @{{ dSHeuristics = {old_q} }}
+$ADS.after = {cap}
+$ADS.compliant = $true
+"""
+    verify = f"""
+$Identity = {dn}
+$ADS.after = {cap}
+$ADS.compliant = {ok}
+"""
+    return RemediationStep(
+        title=title, risk=risk, prerequisites=prerequisites + [
+            "dSHeuristics s'applique à toute la forêt : modification à réaliser par un administrateur de l'entreprise (Enterprise Admins)."],
+        script=wrap("remediation", check_id, title, obj.distinguished_name, body),
+        rollback_script=wrap("rollback", check_id, "Rollback: " + title, obj.distinguished_name, rollback),
+        verification_script=wrap("verification", check_id, "Verify: " + title, obj.distinguished_name, verify),
+        explanation=[
+            {"command": "Get-ADObject 'CN=Directory Service,...' -Properties dSHeuristics",
+             "explanation": "Relit la valeur et refuse de continuer si elle a changé depuis l'audit (aucune écriture à l'aveugle)."},
+            {"command": f"Set-ADObject -Replace @{{ dSHeuristics = '{new}' }}" if not set(new) <= {"0"} else "Set-ADObject -Clear dSHeuristics",
+             "explanation": why + f" Seul le caractère n°{position} change ; les autres réglages de la chaîne sont conservés."},
+        ],
+        changes=[{"object": obj.distinguished_name, "attribute": "dSHeuristics", "before": old, "after": new or "(vide)"}],
+    )

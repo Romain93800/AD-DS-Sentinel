@@ -13,6 +13,7 @@ from functools import cached_property
 from typing import Any, ClassVar, Literal
 
 from ..collector.snapshot import Computer, Snapshot, User
+from .gpo_parse import ParsedGpo, PolicyParseError, b64, decode_text, parse_inf, parse_pol
 
 Severity = Literal["critical", "high", "medium", "low", "info"]
 Status = Literal["fail", "pass", "not_evaluated", "error", "not_implemented"]
@@ -27,6 +28,7 @@ CATEGORIES = {
     "permissions": "Permissions Active Directory",
     "infrastructure": "Infrastructure",
     "privileged": "Comptes et groupes privilégiés",
+    "adcs": "Services de certificats (ADCS)",
 }
 
 
@@ -239,6 +241,34 @@ class AnalysisContext:
                 sids.add(g.sid)
         return sids
 
+    @cached_property
+    def parsed_gpos(self) -> list[ParsedGpo]:
+        """GPO policy files parsed once; ``active`` = at least one enabled link and computer settings enabled."""
+        gpos = {g.id.lower(): g for g in self.snapshot.gpos}
+        out = []
+        for f in self.snapshot.gpo_settings:
+            g = gpos.get(f.gpo_id.lower())
+            links = [lk.target_dn for lk in g.links if lk.enabled] if g else []
+            active = bool(g and links and (g.status or "AllSettingsEnabled") not in ("AllSettingsDisabled", "ComputerSettingsDisabled"))
+            pg = ParsedGpo(gpo_id=f.gpo_id.lower(), name=g.name if g else "{" + f.gpo_id + "}", dn=g.dn if g else None,
+                           active=active, links=links)
+            try:
+                if f.gpttmpl:
+                    pg.inf = parse_inf(decode_text(b64(f.gpttmpl) or b""))
+            except PolicyParseError as exc:
+                pg.errors.append(f"GptTmpl.inf : {exc}")
+            try:
+                if f.machine_registry_pol:
+                    pg.pol = parse_pol(b64(f.machine_registry_pol) or b"")
+            except PolicyParseError as exc:
+                pg.errors.append(f"Registry.pol : {exc}")
+            out.append(pg)
+        return out
+
+    @cached_property
+    def dc_ou_dn(self) -> str:
+        return f"OU=Domain Controllers,{self.domain.distinguished_name}".lower() if self.domain else ""
+
     def is_tier0(self, dn: str | None = None, sid: str | None = None) -> bool:
         if dn and dn.lower() in self.tier0_member_paths:
             return True
@@ -267,6 +297,8 @@ DEFAULT_THRESHOLDS: dict[str, Any] = {
     "dc_patch_max_age_days": 60,
     "domain_admins_max_members": 5,
     "admincount_is_privileged": False,
+    "computer_password_max_age_days": 90,
+    "builtin_admin_recent_days": 35,
 }
 
 

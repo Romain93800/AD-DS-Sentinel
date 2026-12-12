@@ -3,11 +3,13 @@
 Plateforme d'audit, de supervision et de remédiation de la sécurité Active Directory.
 
 * **Collecte en lecture seule** (PowerShell, module ActiveDirectory / GroupPolicy, LDAP/ADSI) → snapshot JSON versionné.
-* **Moteur d'analyse modulaire** : 63 contrôles (62 implémentés), chacun avec preuves, objets concernés, recommandations et références Microsoft.
+* **Moteur d'analyse modulaire** : 109 contrôles (106 implémentés) en 8 catégories, dont les GPO (contenu des stratégies) et ADCS (ESC1-4, ESC9), chacun avec preuves, objets concernés, recommandations et références. Couverture PingCastle détaillée dans [docs/PINGCASTLE_COVERAGE.md](docs/PINGCASTLE_COVERAGE.md).
 * **Centre de remédiation** : scripts PowerShell générés pour chaque objet, explication commande par commande, rollback, vérification, approbation (quatre yeux), exécution contrôlée et journalisée.
 * **Rapports** exécutif / technique (HTML imprimable en PDF), CSV, JSON ; comparaison entre audits.
 
-Documentation : [Architecture](docs/ARCHITECTURE.md) · [Sécurité](docs/SECURITY.md) · [Schéma du snapshot](docs/SNAPSHOT_SCHEMA.md) · [Catalogue des contrôles](docs/CHECKS.md) · [État du projet](docs/STATUS.md)
+Documentation : [Architecture](docs/ARCHITECTURE.md) · [Sécurité](docs/SECURITY.md) · [Schéma du snapshot](docs/SNAPSHOT_SCHEMA.md) · [Catalogue des contrôles](docs/CHECKS.md) · [Couverture PingCastle](docs/PINGCASTLE_COVERAGE.md) · [État du projet](docs/STATUS.md)
+
+Les deux catalogues se régénèrent avec `.venv/bin/python scripts/gen_docs.py`.
 
 ## Démarrage (développement)
 

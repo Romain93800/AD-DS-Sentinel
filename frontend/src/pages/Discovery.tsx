@@ -30,7 +30,7 @@ const STAT_LABEL: Record<string, string> = {
   users_with_spn: "Utilisateurs avec SPN", admin_count: "adminCount = 1", computers: "Ordinateurs",
   computers_enabled: "Ordinateurs actifs", domain_controllers: "Contrôleurs de domaine", gpos: "GPO", ous: "OU",
   trusts: "Approbations", service_accounts: "Comptes de service gérés", sites: "Sites", subnets: "Sous-réseaux",
-  privileged_groups: "Groupes privilégiés",
+  privileged_groups: "Groupes collectés", cert_authorities: "Autorités de certification", cert_templates: "Modèles de certificats",
 };
 
 const DOMAIN_FIELDS: [string, string][] = [

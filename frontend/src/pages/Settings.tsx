@@ -13,6 +13,7 @@ const THRESHOLD_LABEL: Record<string, string> = {
   admin_password_max_age_days: "Âge max. mot de passe administrateur (jours)", min_password_length: "Longueur minimale de mot de passe",
   dc_patch_max_age_days: "Ancienneté max. du dernier correctif DC (jours)", domain_admins_max_members: "Nombre max. d'Admins du domaine",
   admincount_is_privileged: "Considérer adminCount=1 comme privilégié",
+  computer_password_max_age_days: "Âge max. mot de passe machine (jours)", builtin_admin_recent_days: "Usage récent du compte Administrator intégré (jours)",
 };
 
 function General() {

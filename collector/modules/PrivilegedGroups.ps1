@@ -31,6 +31,10 @@ function Get-ADSPrivilegedGroups {
         domain_controllers           = @("$dsid-516", $script:ADParams)
         read_only_domain_controllers = @("$dsid-521", $script:ADParams)
         protected_users              = @("$dsid-525", $script:ADParams)
+        # Not privileged: collected for the anonymous-access checks (members Anonymous Logon / Everyone / Authenticated Users)
+        pre_windows_2000             = @('S-1-5-32-554', $script:ADParams)
+        # Protected by AdminSDHolder (needed to recognise legitimate adminCount=1 accounts), not Tier 0
+        replicator                   = @('S-1-5-32-552', $script:ADParams)
     }
     $cache = @{}
     $resolve = {

@@ -28,6 +28,20 @@ EXPECTED = {
     "ADS-PRV-003": {"adm-alice"}, "ADS-PRV-004": {"bob"}, "ADS-PRV-005": {"svc-sql"}, "ADS-PRV-006": {"APP01$"},
     "ADS-PRV-007": {"dns-op"}, "ADS-PRV-008": {"ex-admin"}, "ADS-PRV-009": {"helpdesk"}, "ADS-PRV-010": {"adm-alice"},
     "ADS-ACC-007": {"adm-alice"}, "ADS-ACL-006": {"Default Domain Policy"}, "ADS-ACL-007": {"Administrator"},
+    # PingCastle gap batch 1
+    "ADS-ACC-011": {"noexpire"}, "ADS-ACC-012": {"hidden"}, "ADS-ACC-013": {"LEGACY01"}, "ADS-ACC-014": {"former-admin"},
+    "ADS-ACC-015": {"dup"}, "ADS-PRV-011": {"Administrator"}, "ADS-PRV-012": {"adm-alice"},
+    "ADS-LDP-004": {"Directory Service"}, "ADS-LDP-005": {"Directory Service"}, "ADS-LDP-006": {"Directory Service"},
+    "ADS-LDP-007": {"ANONYMOUS LOGON"}, "ADS-LDP-008": {"Authenticated Users"}, "ADS-AUTH-007": {"DC01"},
+    "ADS-AUTH-008": {"DC01"}, "ADS-INF-012": {"OLDPC"}, "ADS-INF-013": {"FROZEN01"}, "ADS-INF-014": {"DC02"},
+    "ADS-INF-015": {"DC02"}, "ADS-INF-016": {"lab.local"}, "ADS-INF-017": {"nt4.legacy"}, "ADS-INF-018": {"partner.local"},
+    "ADS-INF-019": {"partner.local"}, "ADS-INF-020": {"partner.local"}, "ADS-INF-021": {"DC01"},
+    # PingCastle gap batch 2 (GPO content)
+    **{f"ADS-GPO-0{n:02d}": {"Workstation Baseline"} for n in (6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)},
+    "ADS-GPO-007": {"lab.local"},
+    # PingCastle gap batch 3 (ADCS)
+    "ADS-PKI-001": {"VulnWeb"}, "ADS-PKI-002": {"AnyPurpose"}, "ADS-PKI-003": {"AgentTpl"}, "ADS-PKI-004": {"Editable"},
+    "ADS-PKI-005": {"NoSecExt"}, "ADS-PKI-006": {"LAB-CA"}, "ADS-ACL-010": {"Directory Service"},
 }
 
 
@@ -87,6 +101,7 @@ def test_severity_escalation(vuln):
     assert results["ADS-INF-001"]["severity"] == "critical"   # out of support DC
     assert results["ADS-GPO-005"]["severity"] == "critical"   # min length < 8
     assert results["ADS-ACL-005"]["severity"] == "critical"   # broad principal controls an OU
+    assert results["ADS-ACC-012"]["severity"] == "critical"   # hidden membership of Domain Admins via primaryGroupID
 
 
 def test_missing_data_never_creates_findings():
@@ -141,3 +156,30 @@ def test_score_and_counts(vuln):
     assert 0 <= summary["score"] < 40 and summary["risk_level"] == "critical"
     assert summary["counts"]["critical"] > 0
     assert summary["affected_objects"] > 0
+
+
+def test_adcs_remediation_keeps_flags_and_handles_signed_values():
+    from app.engine.checks.adcs import Esc1, to_signed32
+    from app.engine.registry import get_check
+
+    snap = Snapshot.model_validate(vulnerable_lab())
+    ctx = AnalysisContext(snap)
+    results = {r["check_id"]: r for r in run_checks(snap, "t")[0]}
+    o = results["ADS-PKI-001"]["objects"][0]
+    from app.engine.base import ObjectFinding
+    obj = ObjectFinding(**{k: o[k] for k in ("name", "object_type", "distinguished_name", "domain", "sid", "attribute",
+                                             "current_value", "recommended_value", "details")})
+    step = get_check("ADS-PKI-001")().remediation(obj, ctx)
+    assert step.executable and "= 43 }" in step.script and "= 41 }" in step.rollback_script   # 0x29 | 0x2 = 0x2B
+    assert to_signed32(0xA6000000) == -1509949440 and to_signed32(0x2B) == 43
+    obj.details["schema_version"] = 1
+    assert not Esc1().remediation(obj, ctx).executable   # v1 templates cannot be edited: documented procedure
+
+
+def test_forest_without_pki_is_compliant_not_unknown():
+    data = vulnerable_lab()
+    data["cert_authorities"], data["cert_templates"] = [], []
+    results, _ = _run(data)
+    for cid in ("ADS-PKI-001", "ADS-PKI-002", "ADS-PKI-006"):
+        assert results[cid]["status"] == "pass" and "Aucune autorité" in results[cid]["message"]
+    assert results["ADS-PKI-007"]["status"] == "not_implemented"

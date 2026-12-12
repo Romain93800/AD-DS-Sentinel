@@ -8,7 +8,7 @@ Le snapshot est produit par `collector/Invoke-ADSentinelCollector.ps1` (JSON UTF
 * `schema_version` : `MAJEUR.MINEUR`. L'import refuse un majeur différent de `1` ; les ajouts mineurs sont rétrocompatibles.
 * `collection.<module>.status` ∈ `ok | partial | failed | skipped`. Un contrôle dont un module requis n'est pas `ok`/`partial` est **non évalué**.
 * Les dates sont en ISO 8601 (UTC). L'heure de référence de l'analyse est `collector.finished_at` (reproductibilité).
-* Valeur `null` = inconnue / non collectée. Exception : pour le registre des DC, `host.registry_ok = true` et une valeur `null` signifient « clé absente » (valeur par défaut de l'OS appliquée par le contrôle).
+* Valeur `null` = inconnue / non collectée. Un champ ajouté après coup (ex. `supported_enc_types` des approbations) est distingué d'une valeur absente grâce à la liste des champs présents (`model_fields_set`) : un ancien snapshot donne « non évalué ». Exception : pour le registre des DC, `host.registry_ok = true` et une valeur `null` signifient « clé absente » (valeur par défaut de l'OS appliquée par le contrôle).
 * Taille maximale à l'import : 512 Mio (configurable).
 
 ## Racine
@@ -25,12 +25,15 @@ Le snapshot est produit par `collector/Invoke-ADSentinelCollector.ps1` (JSON UTF
 | `users[]` | objets | `users` | `sam`, `dn`, `sid`, `enabled`, `uac`, `last_logon`, `pwd_last_set`, `when_created`, `spns[]`, `admin_count`, `supported_enc_types`, `allowed_to_delegate_to[]`, `rbcd_principals[]`, `member_of[]`, `primary_group_id`, `sid_history[]`, `sensitive_attributes[]` (noms uniquement) |
 | `computers[]` | objets | `computers` | `name`, `sam`, `dn`, `sid`, `enabled`, `uac`, `dns_hostname`, `os`, `os_version`, `last_logon`, `pwd_last_set`, `spns[]`, délégations, `laps_legacy`, `laps_windows` |
 | `service_accounts[]` | objets | `service_accounts` | gMSA/MSA/dMSA : `kind`, `password_readers[]` (SID) |
-| `privileged_groups[]` | objets | `privileged_groups` | `key` (ex. `domain_admins`), `name`, `dn`, `sid`, `direct_members[]`, `effective_members[]` (avec `path` d'imbrication) |
-| `trusts[]` | objets | `trusts` | direction, type, filtrage SID, authentification sélective, délégation TGT, AES |
+| `privileged_groups[]` | objets | `privileged_groups` | `key` (ex. `domain_admins`), `name`, `dn`, `sid`, `direct_members[]`, `effective_members[]` (avec `path` d'imbrication). Contient aussi deux groupes non privilégiés utilisés par les contrôles : `pre_windows_2000` (S-1-5-32-554) et `replicator` (S-1-5-32-552) |
+| `trusts[]` | objets | `trusts` | direction, type, filtrage SID, authentification sélective, `trust_attributes`, `supported_enc_types` (msDS-SupportedEncryptionTypes du TDO), `when_changed` |
 | `ous[]` | objets | `ous` | `dn`, `name`, `block_inheritance`, `links[]` (`gpo_id`, `enabled`, `enforced`) |
 | `gpos[]` | objets | `gpos` | `id`, `name`, `status`, `modified`, `links[]`, `permissions[]` (trustee SID, droit) |
+| `gpo_settings[]` | objets | `gpo_settings` | `gpo_id`, `gpttmpl` (base64 de `Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf`), `machine_registry_pol` (base64 de `Machine\Registry.pol`) ; fichiers > 1 Mio ignorés (avertissement) ; analysés par `app/engine/gpo_parse.py` |
 | `gpp_passwords[]` | objets | `gpp` | `gpo_id`, `file`, `element`, `account_name`, `changed` — **jamais** le `cpassword` |
 | `acls[]` | objets | `acls` | `dn`, `object_type`, `owner_sid`, `aces[]` (`trustee_sid`, `rights`, `type`, `object_type` GUID, `is_inherited`…) — ACE de lecture pure exclues |
+| `cert_authorities[]` | objets | `adcs` | autorité d'entreprise : `name`, `dn`, `dns_hostname`, `templates[]` (modèles publiés), `certificates[]` (`subject`, `thumbprint`, `signature_algorithm`, `signature_oid`, `key_algorithm`, `key_size`, `not_after`, décodés par le collecteur : le certificat brut n'est pas stocké) |
+| `cert_templates[]` | objets | `adcs` | `name`, `dn`, `schema_version`, `name_flag`, `enrollment_flag`, `ra_signature`, `ekus[]`, `application_policies[]`, `published_by[]`, `acl` (même format que `acls[]`) |
 | `sites[]`, `subnets[]` | objets | `sites` | topologie |
 | `replication_failures[]` | objets | `replication` | serveur, partenaire, nombre d'échecs, dernière erreur |
 | `dns_zones[]` | objets | `dns` | zone, mise à jour dynamique, intégration AD |
@@ -39,5 +42,5 @@ Le snapshot est produit par `collector/Invoke-ADSentinelCollector.ps1` (JSON UTF
 
 Collecté par `Invoke-Command` sur chaque DC (désactivable avec `-SkipHostChecks`) :
 `reachable`, `error`, `registry_ok`, `registry` (`LDAPServerIntegrity`, `LdapEnforceChannelBinding`, `LmCompatibilityLevel`,
-`NoLMHash`, `RestrictNTLMInDomain`), `smb` (`enable_smb1`, `require_signing`), `spooler` (`status`, `start_type`),
+`NoLMHash`, `RestrictNTLMInDomain`, `RestrictAnonymous`, `RestrictAnonymousSAM`, `EveryoneIncludesAnonymous`, `RestrictNullSessAccess`, `RefusePasswordChange`), `smb` (`enable_smb1`, `require_signing`), `spooler` et `webclient` (`status`, `start_type` ; `Absent` si le service n'est pas installé),
 `last_hotfix` (`id`, `installed_on`), `ldap_unsigned_binds_24h` et `ldap_simple_binds_no_ssl_24h` (événement 2887).

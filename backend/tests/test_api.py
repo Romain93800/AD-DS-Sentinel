@@ -109,7 +109,8 @@ def test_findings_detail_and_objects(client, tokens, scans):
 
 def test_checks_catalogue_and_discovery(client, tokens, scans):
     cat = client.get("/api/checks", headers=auth(tokens["viewer"])).json()
-    assert len(cat["checks"]) == 63
+    from app.engine.registry import all_checks
+    assert len(cat["checks"]) == len(all_checks()) > 63
     assert any(c["id"] == "ADS-ACL-009" and not c["implemented"] for c in cat["checks"])
     disc = client.get("/api/discovery", headers=auth(tokens["viewer"])).json()
     assert disc["domain"]["dns_root"] == "lab.local" and disc["domain_controllers"][0]["name"] == "DC01"

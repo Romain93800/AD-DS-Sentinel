@@ -1,9 +1,8 @@
 # Catalogue des contrôles
 
-Généré depuis le code (`app.engine.registry`). Chaque contrôle est une classe Python pure : snapshot → résultat.
-Un contrôle dont les données requises n'ont pas été collectées renvoie « non évalué », jamais « vulnérable » ni « conforme ».
+Généré par `scripts/gen_docs.py` depuis le registre (`app.engine.registry`). Chaque contrôle est une classe Python pure : snapshot → résultat. Un contrôle dont les données requises n'ont pas été collectées renvoie « non évalué », jamais « vulnérable » ni « conforme ».
 
-Statut : ✅ implémenté et couvert par les tests (`backend/tests/test_checks.py`, cas vulnérable + cas durci) · ⛔ déclaré, non implémenté.
+Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durci) · ⛔ déclaré, non implémenté.
 
 
 ## Sécurité des comptes
@@ -20,6 +19,11 @@ Statut : ✅ implémenté et couvert par les tests (`backend/tests/test_checks.p
 | ADS-ACC-008 | Mot de passe ancien sur le compte Administrator intégré | medium | users | ✅ |
 | ADS-ACC-009 | Comptes avec historique de SID (sIDHistory) | medium | users | ✅ |
 | ADS-ACC-010 | Compte Invité (Guest) activé | medium | users | ✅ |
+| ADS-ACC-011 | Comptes avec mot de passe sans expiration | low | users, privileged_groups | ✅ |
+| ADS-ACC-012 | Groupe principal modifié (appartenance masquée) | medium | users, computers | ✅ |
+| ADS-ACC-013 | Comptes ordinateurs avec chiffrement réversible du mot de passe | medium | computers | ✅ |
+| ADS-ACC-014 | Anciens comptes privilégiés encore marqués adminCount=1 | low | users, privileged_groups | ✅ |
+| ADS-ACC-015 | Objets dupliqués par conflit de réplication (CNF) | low | users, computers | ✅ |
 
 ## Kerberos
 
@@ -45,9 +49,16 @@ Statut : ✅ implémenté et couvert par les tests (`backend/tests/test_checks.p
 | ADS-AUTH-004 | Service Spouleur d'impression actif sur des contrôleurs de domaine | high | domain_controllers | ✅ |
 | ADS-AUTH-005 | Les utilisateurs peuvent joindre des ordinateurs au domaine | medium | domain | ✅ |
 | ADS-AUTH-006 | Stockage des hashs LM autorisé sur des contrôleurs de domaine | medium | domain_controllers | ✅ |
+| ADS-AUTH-007 | Sessions anonymes (null sessions) autorisées sur des contrôleurs de domaine | high | domain_controllers | ✅ |
+| ADS-AUTH-008 | Service WebClient présent et actif sur des contrôleurs de domaine | medium | domain_controllers | ✅ |
 | ADS-LDP-001 | Signature LDAP non exigée | high | domain_controllers | ✅ |
 | ADS-LDP-002 | Liaison de canal LDAP (channel binding) non appliquée | medium | domain_controllers | ✅ |
 | ADS-LDP-003 | Accès LDAP anonyme autorisé (dSHeuristics) | high | domain | ✅ |
+| ADS-LDP-004 | Accès NSPI anonyme autorisé (dSHeuristics) | medium | domain | ✅ |
+| ADS-LDP-005 | Mode de visibilité « List Object » activé (dSHeuristics) | low | domain | ✅ |
+| ADS-LDP-006 | Contrôle d'unicité des UPN/SPN désactivé (dSHeuristics) | medium | domain | ✅ |
+| ADS-LDP-007 | Accès anonyme via le groupe « pré-Windows 2000 » | high | privileged_groups | ✅ |
+| ADS-LDP-008 | « Utilisateurs authentifiés » membre du groupe « pré-Windows 2000 » | low | privileged_groups | ✅ |
 
 ## Stratégies de groupe
 
@@ -58,6 +69,19 @@ Statut : ✅ implémenté et couvert par les tests (`backend/tests/test_checks.p
 | ADS-GPO-003 | GPO critiques modifiables par des comptes non privilégiés | high | gpos, privileged_groups | ✅ |
 | ADS-GPO-004 | GPO non appliquées | low | gpos | ✅ |
 | ADS-GPO-005 | Politique de mot de passe du domaine faible | high | password_policy | ✅ |
+| ADS-GPO-006 | LLMNR n'est pas désactivé par GPO | medium | gpos, gpo_settings | ✅ |
+| ADS-GPO-007 | Journalisation des blocs de script PowerShell non activée par GPO | medium | gpos, gpo_settings | ✅ |
+| ADS-GPO-008 | GPO autorisant le stockage des hashs LM | high | gpos, gpo_settings | ✅ |
+| ADS-GPO-009 | GPO activant le chiffrement réversible des mots de passe | high | gpos, gpo_settings | ✅ |
+| ADS-GPO-010 | GPO autorisant l'authentification LM / NTLMv1 | high | gpos, gpo_settings | ✅ |
+| ADS-GPO-011 | Privilèges sensibles accordés à des groupes larges par GPO | high | gpos, gpo_settings | ✅ |
+| ADS-GPO-012 | Ouverture de session sur les contrôleurs de domaine accordée à des groupes larges | high | gpos, gpo_settings | ✅ |
+| ADS-GPO-013 | Groupes locaux sensibles alimentés par des groupes larges (GPO) | high | gpos, gpo_settings | ✅ |
+| ADS-GPO-014 | GPO ouvrant l'accès anonyme | medium | gpos, gpo_settings | ✅ |
+| ADS-GPO-015 | GPO désactivant la signature LDAP côté client | medium | gpos, gpo_settings | ✅ |
+| ADS-GPO-016 | GPO autorisant l'usage réseau des comptes locaux sans mot de passe | medium | gpos, gpo_settings | ✅ |
+| ADS-GPO-017 | Chemins UNC durcis (SYSVOL / NETLOGON) affaiblis par GPO | medium | gpos, gpo_settings | ✅ |
+| ADS-GPO-018 | WSUS configuré en HTTP | medium | gpos, gpo_settings | ✅ |
 
 ## Permissions Active Directory
 
@@ -72,6 +96,7 @@ Statut : ✅ implémenté et couvert par les tests (`backend/tests/test_checks.p
 | ADS-ACL-007 | Permissions dangereuses sur des comptes privilégiés ou des contrôleurs de domaine | critical | acls, privileged_groups | ✅ |
 | ADS-ACL-008 | Objets sensibles appartenant à un principal non privilégié | high | acls, privileged_groups | ✅ |
 | ADS-ACL-009 | Chemins d'escalade de privilèges indirects (multi-sauts) | high | — | ⛔ Non implémenté |
+| ADS-ACL-010 | Groupes d'opérateurs exclus de la protection AdminSDHolder (dSHeuristics) | medium | domain | ✅ |
 
 ## Infrastructure
 
@@ -88,6 +113,16 @@ Statut : ✅ implémenté et couvert par les tests (`backend/tests/test_checks.p
 | ADS-INF-009 | Ordinateurs sans gestion LAPS du mot de passe administrateur local | high | computers | ✅ |
 | ADS-INF-010 | Zones DNS acceptant les mises à jour dynamiques non sécurisées | high | dns | ✅ |
 | ADS-INF-011 | Sous-réseaux AD non associés à un site | low | sites | ✅ |
+| ADS-INF-012 | Comptes ordinateurs actifs inutilisés | low | computers | ✅ |
+| ADS-INF-013 | Ordinateurs actifs ne renouvelant plus leur mot de passe machine | low | computers | ✅ |
+| ADS-INF-014 | Contrôleurs de domaine ne renouvelant plus leur mot de passe machine | medium | computers | ✅ |
+| ADS-INF-015 | Objets de contrôleurs de domaine inactifs | medium | computers | ✅ |
+| ADS-INF-016 | Un seul contrôleur de domaine | medium | domain_controllers | ✅ |
+| ADS-INF-017 | Approbations de niveau inférieur (Windows NT) | medium | trusts | ✅ |
+| ADS-INF-018 | Approbation autorisant la délégation de TGT | high | trusts | ✅ |
+| ADS-INF-019 | Approbations n'utilisant pas AES | medium | trusts | ✅ |
+| ADS-INF-020 | Approbations probablement inactives | low | trusts | ✅ |
+| ADS-INF-021 | Contrôleurs de domaine refusant les changements de mot de passe machine | medium | domain_controllers | ✅ |
 
 ## Comptes et groupes privilégiés
 
@@ -103,5 +138,20 @@ Statut : ✅ implémenté et couvert par les tests (`backend/tests/test_checks.p
 | ADS-PRV-008 | Comptes désactivés encore membres de groupes privilégiés | low | privileged_groups | ✅ |
 | ADS-PRV-009 | Groupes imbriqués dans des groupes privilégiés | medium | privileged_groups | ✅ |
 | ADS-PRV-010 | Comptes privilégiés avec mot de passe ancien | medium | privileged_groups, users | ✅ |
+| ADS-PRV-011 | Compte Administrator intégré utilisé récemment | medium | users | ✅ |
+| ADS-PRV-012 | Comptes privilégiés hors du groupe Protected Users | medium | users, privileged_groups | ✅ |
 
-**Total : 63 contrôles, 62 implémentés.**
+## Services de certificats (ADCS)
+
+| ID | Contrôle | Sévérité | Données requises | Statut |
+|---|---|---|---|---|
+| ADS-PKI-001 | Modèle de certificat permettant d'usurper n'importe quel compte (ESC1) | critical | adcs | ✅ |
+| ADS-PKI-002 | Modèle de certificat « tout usage » ouvert aux utilisateurs (ESC2) | high | adcs | ✅ |
+| ADS-PKI-003 | Modèle « agent d'inscription » ouvert aux utilisateurs (ESC3) | high | adcs | ✅ |
+| ADS-PKI-004 | Modèle de certificat modifiable par des comptes non privilégiés (ESC4) | high | adcs | ✅ |
+| ADS-PKI-005 | Modèle d'authentification sans extension de sécurité (ESC9) | medium | adcs | ✅ |
+| ADS-PKI-006 | Certificats d'autorité utilisant une cryptographie faible | medium | adcs | ✅ |
+| ADS-PKI-007 | Autorité acceptant des noms alternatifs arbitraires (EDITF_ATTRIBUTESUBJECTALTNAME2, ESC6) | critical | adcs | ⛔ Non implémenté |
+| ADS-PKI-008 | Inscription web ADCS en HTTP / NTLM relayable (ESC8) | high | adcs | ⛔ Non implémenté |
+
+**Total : 109 contrôles, 106 implémentés.**

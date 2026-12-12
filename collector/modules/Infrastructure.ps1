@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS  Modules "domain_controllers", "trusts", "sites", "replication", "dns".
 .NOTES     Read-only. Host checks on DCs use WinRM (Invoke-Command) and only READ:
-           registry values (Get-ItemProperty), SMB server configuration, Spooler service state (CIM),
+           registry values (Get-ItemProperty), SMB server configuration, Spooler/WebClient service state (CIM),
            installed hotfixes (Get-HotFix) and event 2887 of the Directory Service log.
 #>
 
 $script:DcHostBlock = {
     $r = [ordered]@{ registry_ok = $false; registry = [ordered]@{}; smb = [ordered]@{ enable_smb1 = $null; require_signing = $null }
-        spooler = $null; last_hotfix = $null; ldap_unsigned_binds_24h = $null; ldap_simple_binds_no_ssl_24h = $null; errors = @() }
+        spooler = $null; webclient = $null; last_hotfix = $null; ldap_unsigned_binds_24h = $null; ldap_simple_binds_no_ssl_24h = $null; errors = @() }
     try {
         $ntds = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Parameters' -ErrorAction Stop
         $lsa = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Lsa' -ErrorAction Stop
@@ -17,6 +17,13 @@ $script:DcHostBlock = {
         $r.registry.LmCompatibilityLevel = $lsa.LmCompatibilityLevel
         $r.registry.NoLMHash = $lsa.NoLMHash
         $r.registry.RestrictNTLMInDomain = if ($msv) { $msv.RestrictNTLMInDomain } else { $null }
+        $r.registry.RestrictAnonymous = $lsa.RestrictAnonymous
+        $r.registry.RestrictAnonymousSAM = $lsa.RestrictAnonymousSAM
+        $r.registry.EveryoneIncludesAnonymous = $lsa.EveryoneIncludesAnonymous
+        $srv = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -ErrorAction SilentlyContinue
+        $r.registry.RestrictNullSessAccess = if ($srv) { $srv.RestrictNullSessAccess } else { $null }
+        $netlogon = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Netlogon\Parameters' -ErrorAction SilentlyContinue
+        $r.registry.RefusePasswordChange = if ($netlogon) { $netlogon.RefusePasswordChange } else { $null }
         $r.registry_ok = $true
     } catch { $r.errors += "registry: $($_.Exception.Message)" }
     try {
@@ -38,6 +45,13 @@ $script:DcHostBlock = {
             $r.spooler = [ordered]@{ status = [string]$svc.State; start_type = $start }
         } else { $r.spooler = [ordered]@{ status = 'Absent'; start_type = 'Disabled' } }
     } catch { $r.errors += "spooler: $($_.Exception.Message)" }
+    try {
+        $wc = Get-CimInstance -ClassName Win32_Service -Filter "Name='WebClient'" -ErrorAction Stop
+        if ($wc) {
+            $start = switch ($wc.StartMode) { 'Auto' { 'Automatic' } default { [string]$wc.StartMode } }
+            $r.webclient = [ordered]@{ status = [string]$wc.State; start_type = $start }
+        } else { $r.webclient = [ordered]@{ status = 'Absent'; start_type = 'Disabled' } }
+    } catch { $r.errors += "webclient: $($_.Exception.Message)" }
     try {
         $hf = Get-HotFix -ErrorAction Stop | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn -Descending | Select-Object -First 1
         if ($hf) { $r.last_hotfix = [ordered]@{ id = $hf.HotFixID; installed_on = $hf.InstalledOn.ToUniversalTime().ToString('o') } }
@@ -64,7 +78,7 @@ function Get-ADSDomainControllers {
             try {
                 $h = Invoke-Command -ComputerName $dc.HostName -ScriptBlock $script:DcHostBlock -SessionOption $opt -ErrorAction Stop
                 $hostInfo = [ordered]@{ reachable = $true; error = (@($h.errors) -join ' | '); registry_ok = [bool]$h.registry_ok
-                    registry = $h.registry; smb = $h.smb; spooler = $h.spooler; last_hotfix = $h.last_hotfix
+                    registry = $h.registry; smb = $h.smb; spooler = $h.spooler; webclient = $h.webclient; last_hotfix = $h.last_hotfix
                     ldap_unsigned_binds_24h = $h.ldap_unsigned_binds_24h; ldap_simple_binds_no_ssl_24h = $h.ldap_simple_binds_no_ssl_24h }
                 if (@($h.errors).Count -gt 0) { Write-ADSWarning "$($dc.HostName): $(@($h.errors) -join ' | ')" }
             } catch {
@@ -90,7 +104,7 @@ function Get-ADSDomainControllers {
 }
 
 function Get-ADSTrusts {
-    $list = @(Get-ADTrust @script:ADParams -Filter * | ForEach-Object {
+    $list = @(Get-ADTrust @script:ADParams -Filter * -Properties whenChanged, 'msDS-SupportedEncryptionTypes' | ForEach-Object {
         [ordered]@{
             name                       = $_.Name
             target                     = $_.Target
@@ -104,6 +118,8 @@ function Get-ADSTrusts {
             tgt_delegation             = [bool]$_.TGTDelegation
             uses_aes_keys              = [bool]$_.UsesAESKeys
             trust_attributes           = [int]$_.TrustAttributes
+            supported_enc_types        = Get-ADSProp $_ 'msDS-SupportedEncryptionTypes'
+            when_changed               = ConvertTo-ADSDate (Get-ADSProp $_ 'whenChanged')
         }
     })
     return [ordered]@{ trusts = $list; __count = $list.Count }

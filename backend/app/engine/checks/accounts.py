@@ -5,7 +5,7 @@ from ...powershell.literals import q
 from ...powershell.templates import wrap
 from ..base import UAC, AnalysisContext, Check, CheckOutcome, ObjectFinding, RemediationStep, has_flag, sid_rid
 from ..registry import register
-from . import fmt_days, user_obj
+from . import computer_obj, fmt_days, user_obj
 from ._common import REF, disable_account_step, manual_step, uac_step
 
 USER_CMD = ("Get-ADUser -Filter * -Properties userAccountControl,lastLogonTimestamp,pwdLastSet,whenCreated,"
@@ -173,11 +173,12 @@ class InactivePrivilegedAccounts(Check):
     title = "Comptes administrateurs inutilisés"
     category = "accounts"
     severity = "high"
-    description = "Comptes membres de groupes Tier 0, activés, sans connexion depuis « privileged_inactive_days » jours."
+    description = ("Comptes membres de groupes Tier 0, activés, sans connexion depuis « privileged_inactive_days » jours. "
+                   "Le compte Administrator intégré (RID 500) est exclu : il doit justement rester inutilisé (compte de secours, voir ADS-PRV-011).")
     technical_details = "Basé sur lastLogonTimestamp (précision ± 14 jours) et l'appartenance effective (récursive) aux groupes privilégiés."
     risk = "Un compte à privilèges élevés non utilisé n'a aucune raison de rester actif : il élargit la surface d'attaque sans bénéfice."
     business_risk = "Compromission complète du domaine via un compte oublié."
-    detection = "Membre effectif Tier 0 ET enabled ET (dernière connexion > seuil OU jamais connecté)."
+    detection = "Membre effectif Tier 0 ET enabled ET RID ≠ 500 ET (dernière connexion > seuil OU jamais connecté)."
     recommendation = "Retirer les privilèges ou désactiver le compte. Conserver uniquement des comptes d'urgence documentés et surveillés."
     references = [REF["privileged"]]
     requires = ("users", "privileged_groups")
@@ -189,7 +190,7 @@ class InactivePrivilegedAccounts(Check):
         limit = ctx.settings["privileged_inactive_days"]
         objs = []
         for u in _enabled_users(ctx):
-            if not ctx.is_tier0(u.dn, u.sid):
+            if not ctx.is_tier0(u.dn, u.sid) or sid_rid(u.sid) == 500:
                 continue
             last = ctx.days_since(u.last_logon)
             if last is None or last > limit:
@@ -430,3 +431,299 @@ class GuestEnabled(Check):
     def remediation(self, obj, ctx):
         return disable_account_step(self.id, obj, risk="low", prerequisites=[],
                                     why="Désactive le compte Invité intégré.")
+
+
+@register
+class PasswordNeverExpiresAll(Check):
+    id = "ADS-ACC-011"
+    title = "Comptes avec mot de passe sans expiration"
+    category = "accounts"
+    severity = "low"
+    description = ("Comptes utilisateurs activés, non privilégiés, ayant le drapeau DONT_EXPIRE_PASSWORD "
+                   "(les comptes Tier 0 sont traités par ADS-ACC-002).")
+    technical_details = "userAccountControl & 0x10000. Le mot de passe échappe à l'âge maximal de la politique du domaine et des FGPP."
+    risk = "Mots de passe anciens, potentiellement réutilisés ou déjà divulgués, toujours valides."
+    business_risk = "Accès durable en cas de fuite d'identifiants."
+    detection = "enabled = vrai ET non membre Tier 0 ET userAccountControl & 0x10000 ≠ 0."
+    recommendation = ("Retirer le drapeau pour les comptes nominatifs ; pour les comptes de service, migrer vers des gMSA "
+                      "(mot de passe géré et renouvelé automatiquement).")
+    references = [REF["uac"], REF["password_policy"]]
+    requires = ("users", "privileged_groups")
+    collection_commands = [USER_CMD, GROUP_CMD]
+    regression_risk = "Moyen : un compte de service dont le mot de passe expire peut interrompre une application."
+    validation_procedure = "Le bit 0x10000 doit être à 0."
+
+    def evaluate(self, ctx):
+        objs = []
+        for u in _enabled_users(ctx):
+            if has_flag(u.uac, UAC.DONT_EXPIRE_PASSWORD) and not ctx.is_tier0(u.dn, u.sid):
+                age = ctx.days_since(u.pwd_last_set)
+                objs.append(user_obj(u, "userAccountControl", "DONT_EXPIRE_PASSWORD=1", "DONT_EXPIRE_PASSWORD=0",
+                                     password_age=fmt_days(age), has_spn=bool(u.spns)))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        prereq = ["Prévenir le titulaire du compte : son mot de passe sera soumis à l'expiration."]
+        if obj.details.get("has_spn"):
+            prereq.append("Ce compte porte un SPN (compte de service) : préférer une migration vers un gMSA ; "
+                          "sinon planifier le renouvellement du mot de passe dans l'application.")
+        return uac_step(self.id, obj, param="PasswordNeverExpires", value=False, flag=UAC.DONT_EXPIRE_PASSWORD,
+                        title=f"Activer l'expiration du mot de passe de {obj.name}", risk="medium", prerequisites=prereq,
+                        why="Retire DONT_EXPIRE_PASSWORD : l'âge maximal de la politique de mot de passe s'applique.")
+
+
+# Default primary groups (RID): users -> Domain Users (513), Guest -> Domain Guests (514),
+# computers -> Domain Computers (515), DCs -> Domain Controllers (516), RODCs -> Read-only DCs (521).
+USER_PRIMARY = {513}
+COMPUTER_PRIMARY = {515, 516, 521}
+
+
+@register
+class NonDefaultPrimaryGroup(Check):
+    id = "ADS-ACC-012"
+    title = "Groupe principal modifié (appartenance masquée)"
+    category = "accounts"
+    severity = "medium"
+    description = "Comptes dont l'attribut primaryGroupID ne désigne pas le groupe par défaut (Domain Users / Domain Computers)."
+    technical_details = ("L'appartenance au groupe principal n'est pas stockée dans l'attribut member du groupe mais dans primaryGroupID du compte : "
+                         "elle n'apparaît pas dans la plupart des outils (onglet Membres, Get-ADGroup -Properties member). "
+                         "C'est une technique classique pour dissimuler une appartenance privilégiée.")
+    risk = "Appartenance à un groupe (éventuellement privilégié) invisible aux revues d'accès."
+    business_risk = "Privilèges non maîtrisés, persistance d'un attaquant."
+    detection = ("Utilisateur : primaryGroupID ≠ 513 (514 toléré pour le compte Guest). "
+                 "Ordinateur : primaryGroupID ∉ {515, 516, 521}.")
+    recommendation = "Rétablir primaryGroupID à 513 (utilisateurs) ou 515 (ordinateurs) après analyse du groupe visé."
+    references = [{"title": "primaryGroupID attribute (Microsoft Learn)", "url": "https://learn.microsoft.com/windows/win32/adschema/a-primarygroupid"}]
+    requires = ("users", "computers")
+    collection_commands = [USER_CMD, "Get-ADComputer -Filter * -Properties primaryGroupID"]
+    regression_risk = "Moyen : le compte perd l'appartenance implicite au groupe visé (vérifier qu'elle n'est pas légitime)."
+    validation_procedure = "primaryGroupID = 513 (utilisateur) ou 515 (ordinateur)."
+
+    def evaluate(self, ctx):
+        objs = []
+        for u in ctx.snapshot.users:
+            pg = u.primary_group_id
+            if pg is None or pg in USER_PRIMARY or (sid_rid(u.sid) == 501 and pg == 514):
+                continue
+            objs.append(user_obj(u, "primaryGroupID", pg, 513, target_rid=513,
+                                 group_sid=f"{ctx.domain_sid}-{pg}", privileged=ctx.is_tier0(sid=f"{ctx.domain_sid}-{pg}")))
+        for c in ctx.snapshot.computers:
+            pg = c.primary_group_id
+            if pg is None or pg in COMPUTER_PRIMARY:
+                continue
+            objs.append(computer_obj(c, "primaryGroupID", pg, 515, target_rid=515,
+                                     group_sid=f"{ctx.domain_sid}-{pg}", privileged=ctx.is_tier0(sid=f"{ctx.domain_sid}-{pg}")))
+        sev = "critical" if any(o.details["privileged"] for o in objs) else None
+        return CheckOutcome("fail" if objs else "pass", objs, severity_override=sev)
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        target_rid = int(obj.details["target_rid"])
+        old = int(obj.current_value)
+        target_sid = q(f"{ctx.domain_sid}-{target_rid}", "sid")
+        cap = "(Get-ADObject -Server $Server -Identity $Identity -Properties primaryGroupID).primaryGroupID"
+        body = f"""
+$Identity = {dn}
+$TargetGroup = Get-ADGroup -Server $Server -Identity {target_sid} -Properties member
+$ADS.before = {cap}
+if ($ADS.before -ne {old}) {{ throw 'primaryGroupID a changé depuis la collecte : relancer un audit avant correction.' }}
+if (-not ($TargetGroup.member -contains $Identity)) {{ Add-ADGroupMember -Server $Server -Identity $TargetGroup -Members $Identity }}
+Set-ADObject -Server $Server -Identity $Identity -Replace @{{ primaryGroupID = {target_rid} }}
+$ADS.after = {cap}
+$ADS.compliant = ($ADS.after -eq {target_rid})
+"""
+        rollback = f"""
+$Identity = {dn}
+Set-ADObject -Server $Server -Identity $Identity -Replace @{{ primaryGroupID = {old} }}
+$ADS.after = {cap}
+$ADS.compliant = ($ADS.after -eq {old})
+"""
+        verify = f"""
+$Identity = {dn}
+$ADS.after = {cap}
+$ADS.compliant = ($ADS.after -eq {target_rid})
+"""
+        target = obj.distinguished_name or obj.name
+        title = f"Rétablir le groupe principal par défaut de {obj.name}"
+        prereq = [f"Identifier le groupe actuellement désigné (SID {obj.details.get('group_sid')}) et vérifier que cette appartenance n'est pas requise.",
+                  "Lors du changement, Active Directory convertit l'ancienne appartenance principale en appartenance explicite : "
+                  "la retirer ensuite du groupe si elle n'est pas légitime."]
+        return RemediationStep(
+            title=title, risk="medium", prerequisites=prereq,
+            script=wrap("remediation", self.id, title, target, body),
+            rollback_script=wrap("rollback", self.id, "Rollback: " + title, target, rollback),
+            verification_script=wrap("verification", self.id, "Verify: " + title, target, verify),
+            explanation=[
+                {"command": "Get-ADGroup <SID du groupe par défaut> -Properties member",
+                 "explanation": "Le compte doit être membre explicite du groupe cible avant qu'il devienne son groupe principal ; il y est ajouté si besoin."},
+                {"command": f"Set-ADObject -Replace @{{ primaryGroupID = {target_rid} }}",
+                 "explanation": "Rétablit le groupe principal par défaut : l'appartenance cachée devient visible (attribut member)."},
+            ],
+            changes=[{"object": target, "attribute": "primaryGroupID", "before": old, "after": target_rid}])
+
+
+@register
+class ComputerReversibleEncryption(Check):
+    id = "ADS-ACC-013"
+    title = "Comptes ordinateurs avec chiffrement réversible du mot de passe"
+    category = "accounts"
+    severity = "medium"
+    description = "Comptes ordinateurs activés ayant le drapeau ENCRYPTED_TEXT_PWD_ALLOWED."
+    technical_details = "userAccountControl & 0x80 sur un objet computer : le mot de passe machine est stocké sous une forme réversible."
+    risk = "Récupération du mot de passe machine en clair par un attaquant ayant accès à la base NTDS (silver tickets, accès au poste)."
+    business_risk = "Compromission des serveurs ou postes concernés."
+    detection = "Objet computer activé ET userAccountControl & 0x80 ≠ 0."
+    recommendation = "Retirer le drapeau ; le mot de passe machine sera stocké de façon non réversible à son prochain renouvellement automatique."
+    references = [REF["uac"]]
+    requires = ("computers",)
+    collection_commands = ["Get-ADComputer -Filter * -Properties userAccountControl"]
+    regression_risk = "Faible."
+    validation_procedure = "Le bit 0x80 doit être à 0."
+
+    def evaluate(self, ctx):
+        objs = [computer_obj(c, "userAccountControl", "ENCRYPTED_TEXT_PWD_ALLOWED=1", "ENCRYPTED_TEXT_PWD_ALLOWED=0")
+                for c in ctx.snapshot.computers if c.enabled and has_flag(c.uac, UAC.ENCRYPTED_TEXT_PWD_ALLOWED)]
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        return uac_step(self.id, obj, param="AllowReversiblePasswordEncryption", value=False, flag=UAC.ENCRYPTED_TEXT_PWD_ALLOWED,
+                        title=f"Retirer le chiffrement réversible du compte ordinateur {obj.name}", risk="low", prerequisites=[],
+                        why="Retire ENCRYPTED_TEXT_PWD_ALLOWED ; la forme réversible disparaît au prochain changement du mot de passe machine.")
+
+
+PROTECTED_KEYS = ("enterprise_admins", "domain_admins", "schema_admins", "administrators", "account_operators",
+                  "server_operators", "backup_operators", "print_operators", "domain_controllers",
+                  "read_only_domain_controllers", "replicator", "key_admins", "enterprise_key_admins")
+
+
+@register
+class OrphanAdminCount(Check):
+    id = "ADS-ACC-014"
+    title = "Anciens comptes privilégiés encore marqués adminCount=1"
+    category = "accounts"
+    severity = "low"
+    description = "Comptes ayant adminCount = 1 alors qu'ils ne sont plus membres d'aucun groupe protégé par AdminSDHolder."
+    technical_details = ("SDProp positionne adminCount = 1 et désactive l'héritage des permissions sur les membres des groupes protégés. "
+                         "Ces marques ne sont pas retirées quand le compte quitte le groupe : il garde une ACL figée, non gérée par les délégations de son OU.")
+    risk = ("Comptes hors de la gouvernance des délégations (ACL figée), souvent d'anciens administrateurs encore actifs ; "
+            "le mot de passe peut ne pas être réinitialisable par le support.")
+    business_risk = "Dette de privilèges, revues d'accès faussées."
+    detection = ("adminCount = 1 ET compte non membre effectif des groupes protégés (Administrators, Domain/Enterprise/Schema Admins, "
+                 "opérateurs, Replicator, Domain Controllers, Key Admins) ET RID ∉ {500, 502}.")
+    recommendation = "Effacer adminCount et réactiver l'héritage des permissions sur l'objet."
+    references = [REF["adminsdholder"]]
+    requires = ("users", "privileged_groups")
+    collection_commands = [USER_CMD, GROUP_CMD]
+    regression_risk = "Faible : l'objet reprend les permissions héritées de son OU."
+    validation_procedure = "adminCount absent et héritage des permissions actif sur l'objet."
+
+    def evaluate(self, ctx):
+        if "replicator" not in ctx.groups_by_key:
+            return CheckOutcome("not_evaluated", message="Groupe Replicator non collecté (collecteur antérieur) : impossible d'exclure ses membres.")
+        protected = set()
+        for key in PROTECTED_KEYS:
+            g = ctx.groups_by_key.get(key)
+            if g:
+                protected.update(m.dn.lower() for m in g.effective_members)
+        objs = [user_obj(u, "adminCount", 1, "(absent)") for u in ctx.snapshot.users
+                if u.admin_count == 1 and sid_rid(u.sid) not in (500, 502) and u.dn.lower() not in protected]
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        open_de = (
+            "$Path = 'LDAP://' + $Server + '/' + ($Identity -replace '/', '\\/')\n"
+            "$DE = New-Object System.DirectoryServices.DirectoryEntry($Path)\n"
+            "$DE.Options.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl\n"
+            "$DE.RefreshCache(@('nTSecurityDescriptor'))"
+        )
+        sddl = "$DE.ObjectSecurity.GetSecurityDescriptorSddlForm([System.Security.AccessControl.AccessControlSections]::Access)"
+        cap = "(Get-ADObject -Server $Server -Identity $Identity -Properties adminCount).adminCount"
+        state = f"[ordered]@{{ adminCount = {cap}; inheritance_blocked = $DE.ObjectSecurity.AreAccessRulesProtected; sddl = {sddl} }}"
+        body = f"""
+$Identity = {dn}
+{open_de}
+$ADS.before = {state}
+Set-ADObject -Server $Server -Identity $Identity -Clear adminCount
+$SD = $DE.ObjectSecurity
+$SD.SetAccessRuleProtection($false, $true)
+$DE.ObjectSecurity = $SD
+$DE.CommitChanges()
+$DE.RefreshCache(@('nTSecurityDescriptor'))
+$ADS.after = {state}
+$ADS.compliant = (-not $ADS.after.adminCount) -and (-not $ADS.after.inheritance_blocked)
+"""
+        rollback = f"""
+$Identity = {dn}
+{open_de}
+if (-not $Before.before.sddl) {{ throw 'Aucun SDDL sauvegardé : retour arrière impossible.' }}
+Set-ADObject -Server $Server -Identity $Identity -Replace @{{ adminCount = 1 }}
+$SD = $DE.ObjectSecurity
+$SD.SetSecurityDescriptorSddlForm([string]$Before.before.sddl, [System.Security.AccessControl.AccessControlSections]::Access)
+$DE.ObjectSecurity = $SD
+$DE.CommitChanges()
+$DE.RefreshCache(@('nTSecurityDescriptor'))
+$ADS.after = {state}
+$ADS.compliant = ($ADS.after.sddl -eq [string]$Before.before.sddl)
+"""
+        verify = f"""
+$Identity = {dn}
+{open_de}
+$ADS.after = {state}
+$ADS.compliant = (-not $ADS.after.adminCount) -and (-not $ADS.after.inheritance_blocked)
+"""
+        target = obj.distinguished_name or obj.name
+        title = f"Retirer adminCount et réactiver l'héritage sur {obj.name}"
+        return RemediationStep(
+            title=title, risk="low",
+            prerequisites=["Confirmer que le compte n'est plus membre d'aucun groupe protégé (sinon SDProp rétablira adminCount dans l'heure).",
+                           "La DACL complète (SDDL) est sauvegardée pour le retour arrière."],
+            script=wrap("remediation", self.id, title, target, body),
+            rollback_script=wrap("rollback", self.id, "Rollback: " + title, target, rollback, needs_before_state=True),
+            verification_script=wrap("verification", self.id, "Verify: " + title, target, verify),
+            explanation=[
+                {"command": "Set-ADObject -Clear adminCount", "explanation": "Retire la marque laissée par SDProp."},
+                {"command": "SetAccessRuleProtection($false, $true)",
+                 "explanation": "Réactive l'héritage des permissions depuis l'OU ; les ACE explicites existantes sont conservées."},
+                {"command": "SetSecurityDescriptorSddlForm (rollback)", "explanation": "Le retour arrière restaure exactement la DACL sauvegardée et adminCount = 1."},
+            ],
+            changes=[{"object": target, "attribute": "adminCount / héritage DACL", "before": "1 / bloqué", "after": "(absent) / actif"}])
+
+
+@register
+class ReplicationConflictObjects(Check):
+    id = "ADS-ACC-015"
+    title = "Objets dupliqués par conflit de réplication (CNF)"
+    category = "accounts"
+    severity = "low"
+    description = "Comptes utilisateurs ou ordinateurs dont le nom contient « CNF: » (objet créé en double sur deux DC)."
+    technical_details = ("Lorsqu'un même objet est créé simultanément sur deux DC, la réplication conserve les deux et renomme l'un d'eux "
+                         "« <nom>\\0ACNF:<GUID> ». Le doublon garde ses propres attributs et appartenances.")
+    risk = "Comptes fantômes non gérés, appartenances incohérentes, erreurs d'authentification."
+    business_risk = "Hygiène de l'annuaire, comptes non maîtrisés."
+    detection = "distinguishedName contenant « CNF: »."
+    recommendation = "Comparer le doublon et l'original, transférer ce qui est nécessaire, puis supprimer le doublon."
+    references = [{"title": "Active Directory replication conflict objects (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/troubleshoot/windows-server/active-directory/delete-conflict-objects"}]
+    requires = ("users", "computers")
+    collection_commands = [USER_CMD, "Get-ADComputer -Filter *"]
+    regression_risk = "Moyen : vérifier quel objet est réellement utilisé avant suppression."
+    validation_procedure = "Plus aucun objet dont le DN contient « CNF: »."
+
+    def evaluate(self, ctx):
+        objs = [user_obj(u, "distinguishedName", u.dn, "(doublon supprimé)") for u in ctx.snapshot.users if "CNF:" in u.dn]
+        objs += [computer_obj(c, "distinguishedName", c.dn, "(doublon supprimé)") for c in ctx.snapshot.computers if "CNF:" in c.dn]
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        body = f"""
+# 1. Comparer le doublon avec l'objet d'origine (même nom sans le suffixe CNF) : dernière connexion, appartenances, SID.
+Get-ADObject -Identity {dn} -Properties objectSid, lastLogonTimestamp, memberOf, whenCreated
+# 2. Une fois le doublon identifié comme inutilisé, le supprimer (opération non réversible sans corbeille AD) :
+# Remove-ADObject -Identity <DN du doublon> -Confirm
+"""
+        return manual_step(self.id, f"Analyser puis supprimer le doublon {obj.name}", obj.distinguished_name or obj.name, body, risk="medium",
+                           prerequisites=["Vérifier que l'objet conservé est bien celui utilisé (SID référencé dans les ACL et appartenances)."],
+                           explanation=[{"command": "Get-ADObject -Properties ...", "explanation": "Compare les deux objets avant décision."},
+                                        {"command": "Remove-ADObject (commenté)", "explanation": "Suppression à lancer manuellement après validation."}])

@@ -1,7 +1,8 @@
 <#
-.SYNOPSIS  Modules "ous", "gpos", "gpp".
+.SYNOPSIS  Modules "ous", "gpos", "gpo_settings", "gpp".
 .NOTES     Read-only: Get-ADOrganizationalUnit, Get-ADObject, Get-GPO, Get-GPPermission, SYSVOL file reads.
            GPP: only the location of cpassword attributes is recorded, NEVER their value.
+           gpo_settings: raw bytes (base64) of GptTmpl.inf and Machine\Registry.pol, parsed by the backend.
 #>
 
 function ConvertFrom-ADSGpLink {
@@ -73,6 +74,28 @@ function Get-ADSGpos {
         }
     }
     return [ordered]@{ gpos = $gpos.ToArray(); __count = $gpos.Count }
+}
+
+function Get-ADSGpoSettings {
+    $d = Get-ADDomain @script:ADParams
+    $root = "\\$($d.DNSRoot)\SYSVOL\$($d.DNSRoot)\Policies"
+    if (-not (Test-Path -LiteralPath $root)) { throw "SYSVOL inaccessible : $root" }
+    $files = [ordered]@{ gpttmpl = 'Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf'; machine_registry_pol = 'Machine\Registry.pol' }
+    $list = New-Object System.Collections.ArrayList
+    foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction Stop | Where-Object { $_.Name -match '^\{[0-9A-Fa-f-]{36}\}$' })) {
+        $entry = [ordered]@{ gpo_id = $dir.Name.Trim('{}').ToLower(); gpttmpl = $null; machine_registry_pol = $null }
+        foreach ($k in $files.Keys) {
+            $p = Join-Path $dir.FullName $files[$k]
+            if (-not (Test-Path -LiteralPath $p)) { continue }
+            try {
+                $fi = Get-Item -LiteralPath $p -ErrorAction Stop
+                if ($fi.Length -gt 1MB) { Write-ADSWarning "$p ignoré (taille $($fi.Length) octets)"; continue }
+                $entry[$k] = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($p))
+            } catch { Write-ADSWarning "Lecture $p : $($_.Exception.Message)" }
+        }
+        [void]$list.Add($entry)
+    }
+    return [ordered]@{ gpo_settings = $list.ToArray(); __count = $list.Count }
 }
 
 function Get-ADSGppPasswords {
