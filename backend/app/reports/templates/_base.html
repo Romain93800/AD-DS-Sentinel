@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>{% block title %}AD Sentinel{% endblock %}</title>
+<style>
+  :root { --bg:#0b1020; --card:#121a2e; --line:#24304d; --txt:#dbe4f3; --mut:#8a97b1; --crit:#ef4444; --high:#f97316; --med:#eab308; --low:#38bdf8; --ok:#22c55e; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", Inter, system-ui, sans-serif; background: var(--bg); color: var(--txt); margin: 0; padding: 32px; font-size: 13px; line-height: 1.5; }
+  h1 { font-size: 24px; margin: 0 0 4px; } h2 { font-size: 17px; margin: 28px 0 10px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+  h3 { font-size: 14px; margin: 0 0 6px; }
+  .mut { color: var(--mut); } .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+  .kpi { font-size: 26px; font-weight: 700; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; text-transform: uppercase; }
+  .critical { background: rgba(239,68,68,.15); color: var(--crit); } .high { background: rgba(249,115,22,.15); color: var(--high); }
+  .medium { background: rgba(234,179,8,.15); color: var(--med); } .low, .info { background: rgba(56,189,248,.15); color: var(--low); }
+  .pass { background: rgba(34,197,94,.15); color: var(--ok); } .fail { background: rgba(239,68,68,.15); color: var(--crit); }
+  .not_evaluated, .not_implemented, .error { background: rgba(138,151,177,.15); color: var(--mut); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; } th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--mut); font-weight: 600; } code, .mono { font-family: Consolas, "JetBrains Mono", monospace; font-size: 11px; word-break: break-all; }
+  @media print { body { background: #fff; color: #111; padding: 0; } .card { background: #fff; border-color: #ccc; break-inside: avoid; } .mut, th { color: #555; } h2 { border-color: #ccc; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>{% block heading %}{% endblock %}</h1>
+  <div class="mut">Domaine <b>{{ m.scan.domain }}</b> · forêt {{ m.scan.forest or "?" }} · collecte du {{ m.scan.collected_at }} · scan #{{ m.scan.id }} ({{ m.scan.source }})
+  {% if m.redacted %} · <b>données masquées</b>{% endif %}</div>
+  <div class="mut mono">Empreinte SHA-256 du snapshot : {{ m.scan.sha256 }} · collecteur {{ m.scan.collector_version }}</div>
+</header>
+{% block content %}{% endblock %}
+<footer class="mut" style="margin-top:32px">Généré par AD Sentinel. Chaque constat est déduit des données du snapshot identifié ci-dessus ; les contrôles « non évalués » n'ont pas pu être vérifiés faute de données.</footer>
+</body>
+</html>

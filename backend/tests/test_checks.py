@@ -1,0 +1,143 @@
+"""Detection tests: every implemented check must fire on the vulnerable lab and stay silent on the hardened lab."""
+from __future__ import annotations
+
+import pytest
+
+from app.collector.snapshot import Snapshot
+from app.engine.base import AnalysisContext
+from app.engine.registry import all_checks
+from app.engine.runner import run_checks
+
+from .builders import hardened_lab, vulnerable_lab, without_modules
+
+EXPECTED = {
+    "ADS-ACC-001": {"old.user"}, "ADS-ACC-002": {"adm-alice"}, "ADS-ACC-003": {"nopwd"}, "ADS-ACC-004": {"reversible"},
+    "ADS-ACC-005": {"adm-0"}, "ADS-ACC-006": {"unix"}, "ADS-ACC-008": {"Administrator"}, "ADS-ACC-009": {"migrated"},
+    "ADS-ACC-010": {"Guest"}, "ADS-KRB-001": {"asrep"}, "ADS-KRB-002": {"svc-sql"}, "ADS-KRB-003": {"APP01"},
+    "ADS-KRB-004": {"WEB01"}, "ADS-KRB-005": {"WEB01"}, "ADS-KRB-006": {"DC01"}, "ADS-KRB-007": {"krbtgt"},
+    "ADS-KRB-008": {"des"}, "ADS-KRB-009": {"svc-sql"}, "ADS-LDP-001": {"DC01"}, "ADS-LDP-002": {"DC01"},
+    "ADS-LDP-003": {"Directory Service"}, "ADS-AUTH-001": {"DC01"}, "ADS-AUTH-002": {"DC01"}, "ADS-AUTH-003": {"DC01"},
+    "ADS-AUTH-004": {"DC01"}, "ADS-AUTH-005": {"lab.local"}, "ADS-AUTH-006": {"DC01"}, "ADS-GPO-001": {"Administrator"},
+    "ADS-GPO-002": {"Default Domain Policy"}, "ADS-GPO-003": {"Default Domain Policy"}, "ADS-GPO-004": {"Old test GPO"},
+    "ADS-GPO-005": {"Default Domain Policy"}, "ADS-ACL-001": {"lab.local"}, "ADS-ACL-002": {"lab.local"},
+    "ADS-ACL-003": {"CN=AdminSDHolder"}, "ADS-ACL-004": {"Domain Admins"}, "ADS-ACL-005": {"Workstations"},
+    "ADS-ACL-008": {"Workstations"}, "ADS-INF-001": {"DC01"}, "ADS-INF-002": {"XP01"}, "ADS-INF-003": {"lab.local"},
+    "ADS-INF-004": {"partner.local"}, "ADS-INF-005": {"lab.local"}, "ADS-INF-006": {"lab.local"},
+    "ADS-INF-007": {"dc02.lab.local"}, "ADS-INF-008": {"DC01"}, "ADS-INF-009": {"WS002"}, "ADS-INF-010": {"lab.local"},
+    "ADS-INF-011": {"10.9.0.0/24"}, "ADS-PRV-001": {"adm-alice", "svc-sql"}, "ADS-PRV-002": {"adm-alice"},
+    "ADS-PRV-003": {"adm-alice"}, "ADS-PRV-004": {"bob"}, "ADS-PRV-005": {"svc-sql"}, "ADS-PRV-006": {"APP01$"},
+    "ADS-PRV-007": {"dns-op"}, "ADS-PRV-008": {"ex-admin"}, "ADS-PRV-009": {"helpdesk"}, "ADS-PRV-010": {"adm-alice"},
+    "ADS-ACC-007": {"adm-alice"}, "ADS-ACL-006": {"Default Domain Policy"}, "ADS-ACL-007": {"Administrator"},
+}
+
+
+def _run(data):
+    snap = Snapshot.model_validate(data)
+    results, summary = run_checks(snap, "test")
+    return {r["check_id"]: r for r in results}, summary
+
+
+@pytest.fixture(scope="module")
+def vuln():
+    return _run(vulnerable_lab())
+
+
+@pytest.fixture(scope="module")
+def hard():
+    return _run(hardened_lab())
+
+
+def test_every_implemented_check_is_covered_by_a_test():
+    implemented = {c.id for c in all_checks() if c.implemented}
+    missing = implemented - set(EXPECTED)
+    assert not missing, f"Contrôles sans test de détection : {sorted(missing)}"
+
+
+@pytest.mark.parametrize("check_id,names", sorted(EXPECTED.items()))
+def test_detection_on_vulnerable_lab(vuln, check_id, names):
+    results, _ = vuln
+    r = results[check_id]
+    assert r["status"] == "fail", f"{check_id}: {r['status']} {r['message']}"
+    found = {o["name"] for o in r["objects"]}
+    assert names <= found, f"{check_id}: attendu {names}, trouvé {found}"
+    for o in r["objects"]:  # proof requirement: every object carries an attribute and a current value
+        assert o["attribute"] and o["current_value"] is not None
+
+
+def test_no_false_positive_on_hardened_lab(hard):
+    results, summary = hard
+    failing = {cid: [o["name"] for o in r["objects"]] for cid, r in results.items() if r["status"] == "fail"}
+    assert failing == {}, failing
+    assert summary["score"] == 100
+    errors = {cid: r["message"] for cid, r in results.items() if r["status"] == "error"}
+    assert errors == {}
+
+
+def test_hardened_lab_is_actually_evaluated(hard):
+    results, summary = hard
+    not_eval = sorted(cid for cid, r in results.items() if r["status"] == "not_evaluated")
+    assert not_eval == [], not_eval
+    assert results["ADS-ACL-009"]["status"] == "not_implemented"
+
+
+def test_severity_escalation(vuln):
+    results, _ = vuln
+    assert results["ADS-ACC-009"]["severity"] == "critical"   # privileged SID in sIDHistory
+    assert results["ADS-KRB-002"]["severity"] == "critical"   # privileged kerberoastable account
+    assert results["ADS-INF-001"]["severity"] == "critical"   # out of support DC
+    assert results["ADS-GPO-005"]["severity"] == "critical"   # min length < 8
+    assert results["ADS-ACL-005"]["severity"] == "critical"   # broad principal controls an OU
+
+
+def test_missing_data_never_creates_findings():
+    data = without_modules(vulnerable_lab(), "users", "domain_controllers", "acls")
+    results, _ = _run(data)
+    for cid in ("ADS-ACC-001", "ADS-KRB-001", "ADS-LDP-001", "ADS-ACL-001", "ADS-INF-008"):
+        assert results[cid]["status"] == "not_evaluated", cid
+        assert results[cid]["objects"] == []
+
+
+def test_unreachable_dc_is_not_evaluated():
+    data = vulnerable_lab()
+    data["domain_controllers"][0]["host"] = {"reachable": False, "error": "WinRM refusé"}
+    results, _ = _run(data)
+    for cid in ("ADS-LDP-001", "ADS-LDP-002", "ADS-AUTH-001", "ADS-AUTH-002", "ADS-AUTH-004", "ADS-INF-008"):
+        assert results[cid]["status"] == "not_evaluated", cid
+
+
+def test_registry_absent_value_uses_documented_default():
+    data = hardened_lab()
+    data["domain_controllers"][0]["host"]["registry"]["LDAPServerIntegrity"] = None
+    results, _ = _run(data)
+    r = results["ADS-LDP-001"]
+    assert r["status"] == "fail" and "défaut" in r["objects"][0]["current_value"]
+
+
+def test_channel_binding_default_on_2025():
+    data = hardened_lab()
+    data["domain_controllers"][0]["host"]["registry"]["LdapEnforceChannelBinding"] = None
+    results, _ = _run(data)
+    assert results["ADS-LDP-002"]["status"] == "pass"
+
+
+def test_entra_connect_account_is_flagged_with_context():
+    data = hardened_lab()
+    data["acls"][0]["aces"].append({"trustee_sid": "S-1-5-21-1111111111-2222222222-3333333333-1999", "trustee": "LAB\\MSOL_abc123",
+                                    "rights": "ExtendedRight", "type": "Allow", "object_type": "1131f6ad-9c07-11d1-f79f-00c04fc2dcd2",
+                                    "is_inherited": False})
+    results, _ = _run(data)
+    r = results["ADS-ACL-002"]
+    assert r["status"] == "fail" and r["objects"][0]["details"]["entra_connect_candidate"] is True
+
+
+def test_analysis_is_reproducible_with_collection_time():
+    snap = Snapshot.model_validate(vulnerable_lab())
+    ctx = AnalysisContext(snap)
+    assert ctx.now.isoformat().startswith("2026-12-01")
+
+
+def test_score_and_counts(vuln):
+    _, summary = vuln
+    assert 0 <= summary["score"] < 40 and summary["risk_level"] == "critical"
+    assert summary["counts"]["critical"] > 0
+    assert summary["affected_objects"] > 0

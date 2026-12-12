@@ -1,0 +1,33 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --color-ink-950: #070b14;
+  --color-ink-900: #0b1120;
+  --color-ink-850: #0f1729;
+  --color-ink-800: #141d33;
+  --color-ink-700: #1e2a45;
+  --color-ink-600: #2a3a5c;
+  --color-ink-400: #7d8bab;
+  --color-ink-300: #a3b0cc;
+  --color-ink-100: #e2e8f5;
+  --color-accent: #0ea5e9;
+  --color-sev-critical: #ef4444;
+  --color-sev-high: #f97316;
+  --color-sev-medium: #eab308;
+  --color-sev-low: #38bdf8;
+  --color-ok: #22c55e;
+}
+
+html, body, #root { height: 100%; }
+body { @apply bg-ink-950 text-ink-100 font-sans antialiased; }
+::selection { background: rgb(14 165 233 / 0.35); }
+* { scrollbar-width: thin; scrollbar-color: var(--color-ink-600) transparent; }
+
+.card { @apply rounded-xl border border-ink-700/70 bg-ink-900/80 shadow-[0_1px_0_0_rgb(255_255_255/0.03)_inset]; }
+.input { @apply w-full rounded-lg border border-ink-700 bg-ink-850 px-3 py-2 text-sm text-ink-100 placeholder:text-ink-400 outline-none focus:border-accent focus:ring-2 focus:ring-accent/25; }
+.label { @apply mb-1 block text-xs font-medium uppercase tracking-wide text-ink-400; }
+.th { @apply px-3 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-ink-400; }
+.td { @apply px-3 py-2 align-top text-sm; }
+.mono { @apply font-mono text-[12px]; }

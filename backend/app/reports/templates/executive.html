@@ -1,0 +1,22 @@
+{% extends "_base.html" %}
+{% block title %}AD Sentinel - Synthèse exécutive - {{ m.scan.domain }}{% endblock %}
+{% block heading %}Synthèse exécutive — sécurité Active Directory{% endblock %}
+{% block content %}
+{% set s = m.scan.summary %}
+<h2>Niveau de sécurité</h2>
+<div class="grid">
+  <div class="card"><div class="mut">Score global</div><div class="kpi">{{ m.scan.score|int }}/100</div><span class="badge {{ m.scan.risk_level }}">risque {{ m.scan.risk_level }}</span></div>
+  <div class="card"><div class="mut">Vulnérabilités critiques</div><div class="kpi" style="color:var(--crit)">{{ s.counts.critical }}</div></div>
+  <div class="card"><div class="mut">Vulnérabilités élevées</div><div class="kpi" style="color:var(--high)">{{ s.counts.high }}</div></div>
+  <div class="card"><div class="mut">Objets concernés</div><div class="kpi">{{ s.affected_objects }}</div></div>
+</div>
+{% if m.comparison %}<div class="card">Évolution depuis l'audit précédent : {{ "%+d"|format(m.comparison.score_delta|int) }} points ·
+{{ m.comparison.resolved|length }} risque(s) corrigé(s) · {{ m.comparison.new|length + m.comparison.regressions|length }} nouveau(x) risque(s).</div>{% endif %}
+<h2>Principaux risques</h2>
+<table><tr><th>Criticité</th><th>Risque</th><th>Impact métier</th><th>Action recommandée</th></tr>
+{% for f in (m.findings|selectattr('status', 'equalto', 'fail')|list)[:10] %}
+<tr><td><span class="badge {{ f.severity }}">{{ f.severity }}</span></td><td><b>{{ f.title }}</b><div class="mut">{{ f.affected_count }} objet(s)</div></td><td>{{ f.business_risk }}</td><td>{{ f.recommendation }}</td></tr>
+{% endfor %}</table>
+<h2>Couverture de l'audit</h2>
+<div class="card">{{ s.passed_checks }} contrôles conformes, {{ s.failed_checks }} en échec, {{ s.not_evaluated }} non évalués (données indisponibles), {{ s.not_implemented }} non implémentés. Couverture : {{ s.coverage }} %.</div>
+{% endblock %}

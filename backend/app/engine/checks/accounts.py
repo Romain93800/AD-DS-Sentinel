@@ -1,0 +1,432 @@
+"""A. Sécurité des comptes."""
+from __future__ import annotations
+
+from ...powershell.literals import q
+from ...powershell.templates import wrap
+from ..base import UAC, AnalysisContext, Check, CheckOutcome, ObjectFinding, RemediationStep, has_flag, sid_rid
+from ..registry import register
+from . import fmt_days, user_obj
+from ._common import REF, disable_account_step, manual_step, uac_step
+
+USER_CMD = ("Get-ADUser -Filter * -Properties userAccountControl,lastLogonTimestamp,pwdLastSet,whenCreated,"
+            "servicePrincipalName,adminCount,memberOf,primaryGroupID,sIDHistory,msDS-SupportedEncryptionTypes,"
+            "msDS-AllowedToDelegateTo")
+GROUP_CMD = "Get-ADGroupMember -Identity <groupe privilégié> -Recursive (+ résolution du chemin d'imbrication)"
+
+SENSITIVE_ATTRS = ("userPassword", "unixUserPassword", "msSFU30Password", "orclCommonAttribute", "os400Password")
+
+
+def _enabled_users(ctx: AnalysisContext):
+    return [u for u in ctx.snapshot.users if u.enabled and sid_rid(u.sid) != 502]  # 502 = krbtgt
+
+
+@register
+class InactiveUsers(Check):
+    id = "ADS-ACC-001"
+    title = "Comptes utilisateurs actifs inutilisés"
+    category = "accounts"
+    severity = "medium"
+    description = "Comptes activés sans connexion depuis plus de N jours (paramètre « inactive_days »)."
+    technical_details = ("lastLogonTimestamp est répliqué avec un décalage pouvant atteindre 14 jours "
+                         "(ms-DS-Logon-Time-Sync-Interval) : le seuil doit rester largement supérieur à cette valeur. "
+                         "Les comptes jamais utilisés sont retenus s'ils ont été créés avant le seuil.")
+    risk = "Un compte dormant n'est surveillé par personne : sa compromission (mot de passe ancien, réutilisé) passe inaperçue."
+    business_risk = "Accès persistant non maîtrisé, non-conformité aux exigences de revue des accès (ISO 27001 A.5.18)."
+    detection = "enabled = vrai ET (lastLogonTimestamp antérieur au seuil OU jamais connecté ET whenCreated antérieur au seuil)."
+    recommendation = "Valider avec le propriétaire, puis désactiver le compte et le déplacer dans une OU de quarantaine avant suppression."
+    references = [REF["privileged"]]
+    requires = ("users",)
+    collection_commands = [USER_CMD]
+    prerequisites = ["Confirmer avec le responsable métier que le compte n'est plus utilisé (y compris par un service ou une tâche planifiée)."]
+    regression_risk = "Moyen : un compte de service sans connexion interactive peut sembler inactif."
+    validation_procedure = "Relire userAccountControl : le bit ACCOUNTDISABLE (0x2) doit être positionné."
+
+    def evaluate(self, ctx):
+        limit = ctx.settings["inactive_days"]
+        objs = []
+        for u in _enabled_users(ctx):
+            last = ctx.days_since(u.last_logon)
+            created = ctx.days_since(u.when_created)
+            if (last is not None and last > limit) or (last is None and created is not None and created > limit):
+                objs.append(user_obj(u, "lastLogonTimestamp", u.last_logon or "jamais",
+                                     f"connexion < {limit} jours ou compte désactivé",
+                                     inactive_for=fmt_days(last), when_created=u.when_created,
+                                     has_spn=bool(u.spns)))
+        return CheckOutcome("fail" if objs else "pass", objs, evidence={"threshold_days": limit})
+
+    def remediation(self, obj, ctx):
+        prereq = list(self.prerequisites)
+        if obj.details.get("has_spn"):
+            prereq.append("ATTENTION : ce compte porte un SPN ; il est probablement utilisé par un service.")
+        return disable_account_step(self.id, obj, risk="medium", prerequisites=prereq,
+                                    why="Désactive le compte : il ne peut plus s'authentifier, mais reste restaurable.")
+
+
+@register
+class PrivilegedPasswordNeverExpires(Check):
+    id = "ADS-ACC-002"
+    title = "Comptes privilégiés avec mot de passe sans expiration"
+    category = "accounts"
+    severity = "high"
+    description = "Membres effectifs de groupes Tier 0 ayant le drapeau DONT_EXPIRE_PASSWORD."
+    technical_details = "userAccountControl & 0x10000 (DONT_EXPIRE_PASSWORD) sur un compte membre direct ou imbriqué d'un groupe privilégié."
+    risk = "Le mot de passe d'un compte à hauts privilèges peut rester inchangé indéfiniment, augmentant la fenêtre d'exploitation d'une fuite."
+    business_risk = "Compromission durable du domaine en cas de fuite d'un mot de passe administrateur."
+    detection = "Compte activé, membre effectif d'un groupe Tier 0, bit 0x10000 positionné."
+    recommendation = "Retirer le drapeau et appliquer une politique de mot de passe fine (FGPP) adaptée aux administrateurs, ou passer à l'authentification par carte à puce."
+    references = [REF["uac"], REF["fgpp"]]
+    requires = ("users", "privileged_groups")
+    collection_commands = [USER_CMD, GROUP_CMD]
+    regression_risk = "Si le mot de passe est plus ancien que l'âge maximal du domaine, il expirera immédiatement."
+    validation_procedure = "Le bit 0x10000 doit être à 0 après correction."
+
+    def evaluate(self, ctx):
+        max_age = ctx.snapshot.password_policy.max_age_days if ctx.snapshot.password_policy else None
+        objs = []
+        for u in _enabled_users(ctx):
+            if ctx.is_tier0(u.dn, u.sid) and has_flag(u.uac, UAC.DONT_EXPIRE_PASSWORD):
+                age = ctx.days_since(u.pwd_last_set)
+                objs.append(user_obj(u, "userAccountControl", "DONT_EXPIRE_PASSWORD=1", "DONT_EXPIRE_PASSWORD=0",
+                                     password_age=fmt_days(age), password_age_days=age, domain_max_age_days=max_age,
+                                     groups=[k for k, _ in ctx.tier0_member_paths.get(u.dn.lower(), [])]))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        prereq = ["Prévenir le titulaire du compte."]
+        age, max_age = obj.details.get("password_age_days"), obj.details.get("domain_max_age_days")
+        if age is not None and max_age and age > max_age:
+            prereq.append(f"Le mot de passe a {int(age)} jours (> {int(max_age)} jours autorisés) : il expirera "
+                          "immédiatement. Si le compte est utilisé par un service, planifier le changement de mot de passe.")
+        return uac_step(self.id, obj, param="PasswordNeverExpires", value=False, flag=UAC.DONT_EXPIRE_PASSWORD,
+                        title=f"Activer l'expiration du mot de passe de {obj.name}", risk="medium",
+                        prerequisites=prereq, why="Retire DONT_EXPIRE_PASSWORD : la politique d'expiration du domaine/FGPP s'applique.")
+
+
+@register
+class PasswordNotRequired(Check):
+    id = "ADS-ACC-003"
+    title = "Comptes autorisés à ne pas avoir de mot de passe"
+    category = "accounts"
+    severity = "high"
+    description = "Comptes utilisateurs activés avec le drapeau PASSWD_NOTREQD."
+    technical_details = "userAccountControl & 0x20. Le compte peut se voir attribuer un mot de passe vide, quelle que soit la politique du domaine."
+    risk = "Un mot de passe vide ou trivial permet une prise de contrôle immédiate du compte."
+    business_risk = "Accès non autorisé au SI sans effort d'attaque."
+    detection = "enabled = vrai ET userAccountControl & 0x20 ≠ 0."
+    recommendation = "Retirer le drapeau puis s'assurer qu'un mot de passe conforme est défini."
+    references = [REF["uac"]]
+    requires = ("users",)
+    collection_commands = [USER_CMD]
+    regression_risk = "Faible : le retrait du drapeau ne change pas le mot de passe actuel."
+    validation_procedure = "Le bit 0x20 doit être à 0 ; vérifier pwdLastSet."
+
+    def evaluate(self, ctx):
+        objs = [user_obj(u, "userAccountControl", "PASSWD_NOTREQD=1", "PASSWD_NOTREQD=0",
+                         pwd_last_set=u.pwd_last_set, privileged=ctx.is_tier0(u.dn, u.sid))
+                for u in _enabled_users(ctx) if has_flag(u.uac, UAC.PASSWD_NOTREQD)]
+        sev = "critical" if any(o.details["privileged"] for o in objs) else None
+        return CheckOutcome("fail" if objs else "pass", objs, severity_override=sev)
+
+    def remediation(self, obj, ctx):
+        prereq = []
+        if obj.details.get("pwd_last_set") is None:
+            prereq.append("Aucun mot de passe n'a jamais été défini (pwdLastSet = 0) : définir un mot de passe avant de retirer le drapeau.")
+        return uac_step(self.id, obj, param="PasswordNotRequired", value=False, flag=UAC.PASSWD_NOTREQD,
+                        title=f"Exiger un mot de passe pour {obj.name}", risk="low", prerequisites=prereq,
+                        why="Retire PASSWD_NOTREQD : la politique de mot de passe du domaine s'appliquera au prochain changement.")
+
+
+@register
+class ReversibleEncryption(Check):
+    id = "ADS-ACC-004"
+    title = "Comptes stockant le mot de passe en chiffrement réversible"
+    category = "accounts"
+    severity = "high"
+    description = "Comptes activés avec ENCRYPTED_TEXT_PWD_ALLOWED : le mot de passe est conservé de manière déchiffrable."
+    technical_details = "userAccountControl & 0x80. Le mot de passe en clair est récupérable par quiconque peut lire les secrets du domaine (DCSync, sauvegarde NTDS.dit)."
+    risk = "Exposition du mot de passe en clair, réutilisable sur d'autres systèmes."
+    business_risk = "Fuite d'identifiants réutilisables hors AD (VPN, applications métiers)."
+    detection = "enabled = vrai ET userAccountControl & 0x80 ≠ 0."
+    recommendation = "Retirer le drapeau puis forcer un changement de mot de passe (le secret réversible existant n'est effacé qu'au prochain changement)."
+    references = [REF["uac"]]
+    requires = ("users",)
+    collection_commands = [USER_CMD]
+    regression_risk = "Faible, sauf protocoles hérités (CHAP, Digest) qui exigent ce stockage."
+    validation_procedure = "Le bit 0x80 doit être à 0, puis pwdLastSet doit être postérieur à la correction."
+
+    def evaluate(self, ctx):
+        objs = [user_obj(u, "userAccountControl", "ENCRYPTED_TEXT_PWD_ALLOWED=1", "ENCRYPTED_TEXT_PWD_ALLOWED=0")
+                for u in _enabled_users(ctx) if has_flag(u.uac, UAC.ENCRYPTED_TEXT_PWD_ALLOWED)]
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        return uac_step(self.id, obj, param="AllowReversiblePasswordEncryption", value=False,
+                        flag=UAC.ENCRYPTED_TEXT_PWD_ALLOWED, title=f"Désactiver le chiffrement réversible pour {obj.name}",
+                        risk="low", prerequisites=["Vérifier qu'aucune application n'utilise CHAP/Digest avec ce compte.",
+                                                   "Après correction : forcer un changement de mot de passe."],
+                        why="Retire ENCRYPTED_TEXT_PWD_ALLOWED ; le prochain mot de passe ne sera plus stocké de façon réversible.")
+
+
+@register
+class InactivePrivilegedAccounts(Check):
+    id = "ADS-ACC-005"
+    title = "Comptes administrateurs inutilisés"
+    category = "accounts"
+    severity = "high"
+    description = "Comptes membres de groupes Tier 0, activés, sans connexion depuis « privileged_inactive_days » jours."
+    technical_details = "Basé sur lastLogonTimestamp (précision ± 14 jours) et l'appartenance effective (récursive) aux groupes privilégiés."
+    risk = "Un compte à privilèges élevés non utilisé n'a aucune raison de rester actif : il élargit la surface d'attaque sans bénéfice."
+    business_risk = "Compromission complète du domaine via un compte oublié."
+    detection = "Membre effectif Tier 0 ET enabled ET (dernière connexion > seuil OU jamais connecté)."
+    recommendation = "Retirer les privilèges ou désactiver le compte. Conserver uniquement des comptes d'urgence documentés et surveillés."
+    references = [REF["privileged"]]
+    requires = ("users", "privileged_groups")
+    collection_commands = [USER_CMD, GROUP_CMD]
+    regression_risk = "Élevé si le compte est un compte d'urgence (break-glass) : le documenter plutôt que le désactiver."
+    validation_procedure = "Le compte doit être désactivé (0x2) ou ne plus être membre d'un groupe Tier 0."
+
+    def evaluate(self, ctx):
+        limit = ctx.settings["privileged_inactive_days"]
+        objs = []
+        for u in _enabled_users(ctx):
+            if not ctx.is_tier0(u.dn, u.sid):
+                continue
+            last = ctx.days_since(u.last_logon)
+            if last is None or last > limit:
+                objs.append(user_obj(u, "lastLogonTimestamp", u.last_logon or "jamais", f"< {limit} jours",
+                                     inactive_for=fmt_days(last), builtin_admin=sid_rid(u.sid) == 500,
+                                     groups=[k for k, _ in ctx.tier0_member_paths.get(u.dn.lower(), [])]))
+        return CheckOutcome("fail" if objs else "pass", objs, evidence={"threshold_days": limit})
+
+    def remediation(self, obj, ctx):
+        prereq = ["S'assurer qu'au moins deux comptes d'administration actifs et testés subsistent."]
+        if obj.details.get("builtin_admin"):
+            prereq.append("Compte Administrator intégré (RID 500) : souvent conservé comme compte d'urgence. "
+                          "Préférer un mot de passe long sous séquestre et une alerte sur son utilisation.")
+        return disable_account_step(self.id, obj, risk="high", prerequisites=prereq,
+                                    why="Désactive le compte administrateur inutilisé ; ses appartenances sont conservées pour un éventuel retour arrière.")
+
+
+@register
+class SensitiveAttributes(Check):
+    id = "ADS-ACC-006"
+    title = "Mots de passe exposés dans des attributs lisibles"
+    category = "accounts"
+    severity = "high"
+    description = "Attributs hérités (userPassword, unixUserPassword, msSFU30Password...) renseignés sur des comptes."
+    technical_details = ("Ces attributs ne sont pas des secrets protégés par l'annuaire et sont souvent lisibles par tous les utilisateurs authentifiés. "
+                         "Le collecteur n'enregistre que le NOM de l'attribut renseigné, jamais sa valeur.")
+    risk = "Récupération de mots de passe (souvent en clair ou faiblement encodés) par n'importe quel utilisateur du domaine."
+    business_risk = "Fuite d'identifiants triviale à exploiter."
+    detection = "Présence d'une valeur dans l'un des attributs : " + ", ".join(SENSITIVE_ATTRS) + "."
+    recommendation = "Effacer l'attribut et changer le mot de passe du compte, considéré comme exposé."
+    requires = ("users",)
+    collection_commands = ["Get-ADUser -LDAPFilter '(|(userPassword=*)(unixUserPassword=*)(msSFU30Password=*)(orclCommonAttribute=*)(os400Password=*))'"]
+    regression_risk = "Faible, sauf intégration UNIX/NIS héritée qui lirait encore ces attributs."
+    validation_procedure = "L'attribut ne doit plus contenir de valeur."
+
+    def evaluate(self, ctx):
+        objs = []
+        for u in ctx.snapshot.users:
+            for attr in u.sensitive_attributes:
+                if attr in SENSITIVE_ATTRS:
+                    objs.append(user_obj(u, attr, "renseigné (valeur non collectée)", "vide"))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        attr = q(obj.attribute or "", "attribute")
+        count = ("@(Get-ADObject -Server $Server -Identity $Identity -Properties $Attr | "
+                 "Select-Object -ExpandProperty $Attr -ErrorAction SilentlyContinue).Count")
+        body = f"""
+$Identity = {dn}
+$Attr = {attr}
+$ADS.before = {count}
+Set-ADObject -Server $Server -Identity $Identity -Clear $Attr
+$ADS.after = {count}
+$ADS.compliant = ($ADS.after -eq 0)
+"""
+        verify = f"""
+$Identity = {dn}
+$Attr = {attr}
+$ADS.after = {count}
+$ADS.compliant = ($ADS.after -eq 0)
+"""
+        target = obj.distinguished_name or obj.name
+        title = f"Effacer {obj.attribute} sur {obj.name}"
+        return RemediationStep(
+            title=title, risk="low",
+            script=wrap("remediation", self.id, title, target, body),
+            verification_script=wrap("verification", self.id, "Verify: " + title, target, verify),
+            rollback_script=None,
+            prerequisites=["Aucun retour arrière : la valeur n'est volontairement jamais collectée ni sauvegardée.",
+                           "Changer ensuite le mot de passe du compte (valeur considérée comme compromise)."],
+            explanation=[{"command": f"Set-ADObject -Identity <DN> -Clear {obj.attribute}",
+                          "explanation": "Supprime toutes les valeurs de l'attribut. Seul le nombre de valeurs est journalisé."}],
+            changes=[{"object": target, "attribute": obj.attribute, "before": "renseigné", "after": "vide"}])
+
+
+@register
+class PrivilegedDelegable(Check):
+    id = "ADS-ACC-007"
+    title = "Comptes privilégiés délégables"
+    category = "accounts"
+    severity = "medium"
+    description = "Comptes Tier 0 sans « Le compte est sensible et ne peut pas être délégué » et hors du groupe Protected Users."
+    technical_details = "userAccountControl & 0x100000 (NOT_DELEGATED) absent et compte non membre de Protected Users (RID 525)."
+    risk = "Les identifiants de l'administrateur peuvent être délégués à un serveur compromis (délégation Kerberos) et réutilisés."
+    business_risk = "Élévation vers le contrôle total du domaine depuis un serveur applicatif compromis."
+    detection = "Membre effectif Tier 0, activé, sans NOT_DELEGATED ni appartenance à Protected Users."
+    recommendation = "Positionner NOT_DELEGATED sur tous les comptes d'administration ; ajouter les comptes humains à Protected Users après tests."
+    references = [REF["protected_users"]]
+    requires = ("users", "privileged_groups")
+    collection_commands = [USER_CMD, GROUP_CMD]
+    regression_risk = "Faible pour NOT_DELEGATED. Protected Users désactive NTLM, DES/RC4 et le cache d'identifiants : à tester."
+    validation_procedure = "Le bit 0x100000 doit être positionné."
+
+    def evaluate(self, ctx):
+        pu = ctx.groups_by_key.get("protected_users")
+        pu_members = {m.dn.lower() for m in pu.effective_members} if pu else set()
+        objs = [user_obj(u, "userAccountControl", "NOT_DELEGATED=0", "NOT_DELEGATED=1", protected_users=False)
+                for u in _enabled_users(ctx)
+                if ctx.is_tier0(u.dn, u.sid) and not has_flag(u.uac, UAC.NOT_DELEGATED) and u.dn.lower() not in pu_members]
+        return CheckOutcome("fail" if objs else "pass", objs,
+                            evidence={"protected_users_collected": pu is not None})
+
+    def remediation(self, obj, ctx):
+        return uac_step(self.id, obj, param="AccountNotDelegated", value=True, flag=UAC.NOT_DELEGATED,
+                        title=f"Marquer {obj.name} comme sensible (non délégable)", risk="low",
+                        prerequisites=["Vérifier que le compte n'est pas utilisé par une application reposant sur la délégation Kerberos."],
+                        why="Positionne NOT_DELEGATED : le KDC refusera de délivrer des tickets délégables pour ce compte.")
+
+
+@register
+class BuiltinAdminPasswordAge(Check):
+    id = "ADS-ACC-008"
+    title = "Mot de passe ancien sur le compte Administrator intégré"
+    category = "accounts"
+    severity = "medium"
+    description = "Le mot de passe du compte RID 500 n'a pas été changé depuis « admin_password_max_age_days » jours."
+    technical_details = "pwdLastSet du compte dont le SID se termine par -500. Ce compte n'est jamais verrouillé par la politique de verrouillage."
+    risk = "Mot de passe probablement connu d'anciens administrateurs ou présent dans d'anciennes sauvegardes/documentations."
+    business_risk = "Accès administrateur total par des personnes n'en ayant plus le droit."
+    detection = "RID 500, âge du mot de passe > seuil."
+    recommendation = "Changer le mot de passe (long, aléatoire, conservé sous séquestre) et surveiller l'utilisation du compte."
+    references = [REF["privileged"]]
+    requires = ("users",)
+    collection_commands = [USER_CMD]
+    regression_risk = "Faible, sauf si le compte est (à tort) utilisé par des services."
+    validation_procedure = "pwdLastSet doit être postérieur à la correction."
+
+    def evaluate(self, ctx):
+        limit = ctx.settings["admin_password_max_age_days"]
+        objs = []
+        for u in ctx.snapshot.users:
+            if sid_rid(u.sid) == 500 and u.sid.startswith(ctx.domain_sid):
+                age = ctx.days_since(u.pwd_last_set)
+                if age is None or age > limit:
+                    objs.append(user_obj(u, "pwdLastSet", u.pwd_last_set or "jamais", f"< {limit} jours",
+                                         password_age=fmt_days(age)))
+        return CheckOutcome("fail" if objs else "pass", objs, evidence={"threshold_days": limit})
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        body = f"""
+$Identity = {dn}
+# AD Sentinel ne manipule jamais de mot de passe : saisie interactive par l'administrateur.
+$NewPassword = Read-Host -AsSecureString -Prompt 'Nouveau mot de passe (25 caractères ou plus)'
+Set-ADAccountPassword -Server $Server -Identity $Identity -Reset -NewPassword $NewPassword
+$ADS.after = (Get-ADUser -Server $Server -Identity $Identity -Properties pwdLastSet).pwdLastSet
+"""
+        return manual_step(self.id, f"Changer le mot de passe de {obj.name}", obj.distinguished_name or obj.name, body,
+                           risk="low", prerequisites=["Exécuter interactivement depuis un poste d'administration Tier 0.",
+                                                      "Placer le nouveau mot de passe sous séquestre (coffre-fort)."],
+                           explanation=[{"command": "Set-ADAccountPassword -Reset -NewPassword (Read-Host -AsSecureString)",
+                                         "explanation": "Réinitialise le mot de passe ; la saisie reste locale à la console de l'administrateur."}])
+
+
+@register
+class SidHistory(Check):
+    id = "ADS-ACC-009"
+    title = "Comptes avec historique de SID (sIDHistory)"
+    category = "accounts"
+    severity = "medium"
+    description = "Comptes portant des SID d'un autre domaine (ou du même domaine) dans sIDHistory."
+    technical_details = ("sIDHistory est ajouté au jeton d'accès. Un SID privilégié (RID 500/512/518/519, S-1-5-32-544) ou un SID du domaine "
+                         "courant dans sIDHistory est un indicateur classique de persistance (attaque SID History).")
+    risk = "Élévation de privilèges silencieuse : le compte hérite des droits des SID historiques."
+    business_risk = "Porte dérobée invisible dans les appartenances de groupes."
+    detection = "sIDHistory non vide ; criticité portée à CRITIQUE si un SID est privilégié ou appartient au domaine courant."
+    recommendation = "Après fin de migration et re-permissionnement des ressources, supprimer les valeurs sIDHistory."
+    references = [REF["sid_filtering"]]
+    requires = ("users",)
+    collection_commands = ["Get-ADUser -LDAPFilter '(sIDHistory=*)' -Properties sIDHistory"]
+    regression_risk = "Moyen : perte d'accès aux ressources encore autorisées via l'ancien SID."
+    validation_procedure = "sIDHistory ne doit plus contenir la valeur supprimée."
+
+    def evaluate(self, ctx):
+        objs, critical = [], False
+        for u in ctx.snapshot.users:
+            for sid in u.sid_history:
+                rid = sid_rid(sid)
+                dangerous = rid in (500, 512, 516, 518, 519) or sid == "S-1-5-32-544" or sid.startswith(ctx.domain_sid + "-")
+                critical |= dangerous
+                objs.append(user_obj(u, "sIDHistory", sid, "(vide)", privileged_or_same_domain=dangerous))
+        return CheckOutcome("fail" if objs else "pass", objs, severity_override="critical" if critical else None)
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        sid = q(str(obj.current_value), "sid")
+        cap = "@((Get-ADUser -Server $Server -Identity $Identity -Properties sIDHistory).sIDHistory | ForEach-Object { $_.Value })"
+        body = f"""
+$Identity = {dn}
+$Sid = {sid}
+$ADS.before = {cap}
+Set-ADUser -Server $Server -Identity $Identity -Remove @{{ sIDHistory = $Sid }}
+$ADS.after = {cap}
+$ADS.compliant = -not ($ADS.after -contains $Sid)
+"""
+        verify = f"""
+$Identity = {dn}
+$Sid = {sid}
+$ADS.after = {cap}
+$ADS.compliant = -not ($ADS.after -contains $Sid)
+"""
+        target = obj.distinguished_name or obj.name
+        title = f"Supprimer {obj.current_value} de sIDHistory de {obj.name}"
+        return RemediationStep(
+            title=title, risk="medium", rollback_script=None,
+            script=wrap("remediation", self.id, title, target, body),
+            verification_script=wrap("verification", self.id, "Verify: " + title, target, verify),
+            prerequisites=["Retour arrière impossible : sIDHistory ne peut être réécrit que par un outil de migration (ADMT).",
+                           "Vérifier qu'aucune ressource n'est encore accessible uniquement via ce SID historique."],
+            explanation=[{"command": "Set-ADUser -Identity <DN> -Remove @{ sIDHistory = '<SID>' }",
+                          "explanation": "Retire la seule valeur ciblée de sIDHistory."}],
+            changes=[{"object": target, "attribute": "sIDHistory", "before": obj.current_value, "after": "(retiré)"}])
+
+
+@register
+class GuestEnabled(Check):
+    id = "ADS-ACC-010"
+    title = "Compte Invité (Guest) activé"
+    category = "accounts"
+    severity = "medium"
+    description = "Le compte intégré Guest (RID 501) est activé."
+    technical_details = "Le compte Guest permet des accès anonymes déguisés et ne doit jamais être activé dans un domaine."
+    risk = "Accès aux ressources partagées sans identifiant nominatif."
+    business_risk = "Accès non traçable aux données."
+    detection = "Compte RID 501 du domaine avec enabled = vrai."
+    recommendation = "Désactiver le compte Guest."
+    requires = ("users",)
+    collection_commands = [USER_CMD]
+    regression_risk = "Très faible."
+    validation_procedure = "Le compte doit être désactivé."
+
+    def evaluate(self, ctx):
+        objs = [user_obj(u, "enabled", True, False) for u in ctx.snapshot.users
+                if sid_rid(u.sid) == 501 and u.sid.startswith(ctx.domain_sid) and u.enabled]
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        return disable_account_step(self.id, obj, risk="low", prerequisites=[],
+                                    why="Désactive le compte Invité intégré.")

@@ -1,0 +1,60 @@
+{% extends "_base.html" %}
+{% block title %}AD Sentinel - Rapport technique - {{ m.scan.domain }}{% endblock %}
+{% block heading %}Rapport technique de sécurité Active Directory{% endblock %}
+{% block content %}
+{% set s = m.scan.summary %}
+<h2>Synthèse</h2>
+<div class="grid">
+  <div class="card"><div class="mut">Score</div><div class="kpi">{{ m.scan.score|int }}/100</div><span class="badge {{ m.scan.risk_level }}">risque {{ m.scan.risk_level }}</span></div>
+  <div class="card"><div class="mut">Critiques</div><div class="kpi" style="color:var(--crit)">{{ s.counts.critical }}</div></div>
+  <div class="card"><div class="mut">Élevées</div><div class="kpi" style="color:var(--high)">{{ s.counts.high }}</div></div>
+  <div class="card"><div class="mut">Moyennes</div><div class="kpi" style="color:var(--med)">{{ s.counts.medium }}</div></div>
+  <div class="card"><div class="mut">Faibles</div><div class="kpi" style="color:var(--low)">{{ s.counts.low }}</div></div>
+  <div class="card"><div class="mut">Objets concernés</div><div class="kpi">{{ s.affected_objects }}</div></div>
+  <div class="card"><div class="mut">Couverture</div><div class="kpi">{{ s.coverage }}%</div><div class="mut">{{ s.not_evaluated }} non évalués · {{ s.not_implemented }} non implémentés</div></div>
+</div>
+<div class="card"><h3>Inventaire</h3>
+  <div class="mut">{% for k, v in s.inventory.items() %}{{ k }} : <b>{{ v }}</b>{% if not loop.last %} · {% endif %}{% endfor %}</div>
+</div>
+<div class="card"><h3>État de la collecte</h3>
+<table><tr><th>Module</th><th>Statut</th><th>Durée</th><th>Détail</th></tr>
+{% for k, v in m.scan.collection_status.items() %}<tr><td>{{ k }}</td><td><span class="badge {{ 'pass' if v.status == 'ok' else ('medium' if v.status == 'partial' else 'fail') }}">{{ v.status }}</span></td><td>{{ v.duration_ms }} ms</td><td class="mut">{{ v.error or '' }}{% for w in v.warnings %}<br>{{ w }}{% endfor %}</td></tr>{% endfor %}
+</table></div>
+
+{% if m.comparison %}{% set c = m.comparison %}
+<h2>Comparaison avec l'audit précédent (#{{ c.a.id }})</h2>
+<div class="card">Score : {{ c.a.score|int }} → <b>{{ c.b.score|int }}</b> ({{ "%+d"|format(c.score_delta|int) }}) ·
+  {{ c.new|length }} nouveau(x) · {{ c.resolved|length }} corrigé(s) · {{ c.regressions|length }} régression(s) · {{ c.persistent|length }} persistant(s)
+  {% for label, rows in [("Nouveaux", c.new), ("Corrigés", c.resolved), ("Régressions", c.regressions)] %}{% if rows %}
+  <h3 style="margin-top:10px">{{ label }}</h3><table>{% for r in rows %}<tr><td class="mono">{{ r.check_id }}</td><td>{{ r.title }}</td><td><span class="badge {{ r.severity }}">{{ r.severity }}</span></td></tr>{% endfor %}</table>
+  {% endif %}{% endfor %}
+</div>{% endif %}
+
+<h2>Vulnérabilités détectées</h2>
+{% for f in m.findings if f.status == 'fail' %}
+<div class="card">
+  <h3><span class="badge {{ f.severity }}">{{ f.severity }}</span> <span class="mono">{{ f.check_id }}</span> {{ f.title }}</h3>
+  <div class="mut">{{ f.category_label }} · {{ f.affected_count }} objet(s){% if f.message %} · {{ f.message }}{% endif %}</div>
+  <p>{{ f.description }}</p>
+  <p><b>Détails techniques.</b> {{ f.technical_details }}</p>
+  <p><b>Risque.</b> {{ f.risk }} <b>Impact métier.</b> {{ f.business_risk }}</p>
+  <p><b>Recommandation.</b> {{ f.recommendation }}</p>
+  {% if f.references %}<p class="mut">Références : {% for r in f.references %}<a style="color:var(--low)" href="{{ r.url }}">{{ r.title }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+  <table><tr><th>Objet</th><th>Type</th><th>Distinguished Name</th><th>Attribut</th><th>Valeur actuelle</th><th>Recommandé</th></tr>
+  {% for o in f.objects[:200] %}<tr><td>{{ o.name }}</td><td>{{ o.type }}</td><td class="mono">{{ o.dn or '' }}</td><td>{{ o.attribute or '' }}</td><td class="mono">{{ o.current or '' }}</td><td class="mono">{{ o.recommended or '' }}</td></tr>{% endfor %}
+  </table>{% if f.objects|length > 200 %}<div class="mut">… {{ f.objects|length - 200 }} objet(s) supplémentaire(s) dans l'export CSV/JSON.</div>{% endif %}
+  <p class="mut mono">Preuve : commandes de collecte = {{ f.evidence.collection_commands|join(' | ') }}</p>
+</div>
+{% else %}<div class="card">Aucune vulnérabilité détectée parmi les contrôles évalués.</div>
+{% endfor %}
+
+<h2>Contrôles conformes, non évalués ou non implémentés</h2>
+<table><tr><th>ID</th><th>Contrôle</th><th>Statut</th><th>Détail</th></tr>
+{% for f in m.findings if f.status != 'fail' %}<tr><td class="mono">{{ f.check_id }}</td><td>{{ f.title }}</td><td><span class="badge {{ f.status }}">{{ f.status }}</span></td><td class="mut">{{ f.message or '' }}</td></tr>{% endfor %}
+</table>
+
+<h2>État des remédiations</h2>
+{% if m.remediation %}<table><tr><th>Action</th><th>Contrôle</th><th>Statut</th><th>Risque</th><th>Approuvée par</th><th>Exécutée par</th><th>Date</th></tr>
+{% for a in m.remediation %}<tr><td>{{ a.title }}</td><td class="mono">{{ a.check_id }}</td><td>{{ a.status }}</td><td><span class="badge {{ a.risk }}">{{ a.risk }}</span></td><td>{{ a.approved_by or '' }}</td><td>{{ a.executed_by or '' }}</td><td>{{ a.executed_at or '' }}</td></tr>{% endfor %}
+</table>{% else %}<div class="card mut">Aucun plan de remédiation associé à cet audit.</div>{% endif %}
+{% endblock %}
