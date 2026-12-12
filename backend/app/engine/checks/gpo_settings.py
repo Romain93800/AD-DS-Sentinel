@@ -578,16 +578,16 @@ def _unc_host(path: str) -> str | None:
 @register
 class ScriptsOutsideDomain(_GpoSettingsCheck):
     id = "ADS-GPO-020"
-    title = "Scripts de démarrage ou d'ouverture de session hébergés hors du domaine"
+    title = "Scripts et fichiers déployés par GPO hébergés hors du domaine"
     severity = "medium"
     gpmc_path = "Configuration ordinateur / utilisateur > Stratégies > Paramètres Windows > Scripts"
-    description = ("Un script exécuté par GPO (démarrage, arrêt, ouverture ou fermeture de session) ou par l'attribut scriptPath d'un compte "
-                   "est lu depuis un serveur qui n'appartient pas au domaine.")
+    description = ("Un script exécuté par GPO (démarrage, arrêt, ouverture ou fermeture de session), un fichier copié par les préférences GPO "
+                   "(Files.xml) ou le script de l'attribut scriptPath d'un compte est lu depuis un serveur qui n'appartient pas au domaine.")
     technical_details = ("Le script s'exécute en SYSTEM (démarrage) ou sous l'identité de chaque utilisateur (ouverture de session). Quiconque contrôle "
                          "le serveur qui l'héberge (autre domaine, serveur non géré, nom DNS disponible) exécute du code sur toutes les machines visées.")
     risk = "Exécution de code à grande échelle par le propriétaire du serveur hébergeant le script."
     business_risk = "Compromission en masse des postes, dépendance de sécurité envers un tiers."
-    detection = ("Chemin UNC (scripts.ini / psscripts.ini d'une GPO active, ou scriptPath d'un utilisateur actif) dont l'hôte n'est ni le domaine, "
+    detection = ("Chemin UNC (scripts.ini / psscripts.ini / Files.xml fromPath d'une GPO active, ou scriptPath d'un utilisateur actif) dont l'hôte n'est ni le domaine, "
                  "ni son nom NetBIOS, ni un ordinateur du domaine.")
     recommendation = "Déplacer les scripts dans SYSVOL (\\\\<domaine>\\NETLOGON ou le dossier de la GPO) et corriger les chemins."
     regression_risk = "Faible si le script est recopié à l'identique."
@@ -634,6 +634,20 @@ class ScriptsOutsideDomain(_GpoSettingsCheck):
                         if host and not self.in_domain(ctx, host):
                             objs.append(gpo_obj(g, f"script {sec}", value, "\\\\<domaine>\\SYSVOL ou NETLOGON", host=host,
                                                 trusted_domain=self.trust_of(ctx, host), file=kind))
+            for kind in ("machine_files", "user_files"):
+                raw = getattr(f, kind, None) if f else None
+                if not raw:
+                    continue
+                try:
+                    xml_text = decode_text(b64(raw) or b"")
+                except PolicyParseError as exc:
+                    g.errors.append(f"{kind} : {exc}")
+                    continue
+                for src in re.findall(r'fromPath="([^"]*)"', xml_text):
+                    host = _unc_host(src)
+                    if host and not self.in_domain(ctx, host):
+                        objs.append(gpo_obj(g, "fichier déployé (GPP Files)", src, "source dans SYSVOL", host=host,
+                                            trusted_domain=self.trust_of(ctx, host), file=kind))
         if ctx.snapshot.module_ok("users"):
             for u in ctx.snapshot.users:
                 host = _unc_host(u.script_path or "")
@@ -654,3 +668,219 @@ Get-ChildItem -LiteralPath ('\\\\' + $env:USERDNSDOMAIN + '\\NETLOGON') | Select
                            risk="medium", modules=(),
                            prerequisites=["Relire le contenu du script avant de le recopier (il a pu être modifié par le propriétaire du serveur)."],
                            explanation=[{"command": "Get-ChildItem NETLOGON", "explanation": "Vérifie le contenu actuel du partage NETLOGON."}])
+
+
+# --------------------------------------------------------------------------- audit policy on domain controllers
+# Advanced audit subcategory GUIDs ({...-69AE-11D9-BED3-505054503030}) and the legacy category covering each of them.
+AUDIT_SUFFIX = "-69ae-11d9-bed3-505054503030"
+AUDIT_SUBCATEGORIES = {
+    "0cce923f": ("Validation des informations d'identification (Credential Validation)", "AuditAccountLogon"),
+    "0cce9242": ("Service d'authentification Kerberos (Kerberos Authentication Service)", "AuditAccountLogon"),
+    "0cce9240": ("Opérations de ticket de service Kerberos (Kerberos Service Ticket Operations)", "AuditAccountLogon"),
+    "0cce9236": ("Gestion des comptes d'ordinateur (Computer Account Management)", "AuditAccountManage"),
+    "0cce9237": ("Gestion des groupes de sécurité (Security Group Management)", "AuditAccountManage"),
+    "0cce9235": ("Gestion des comptes d'utilisateur (User Account Management)", "AuditAccountManage"),
+    "0cce923b": ("Accès au service d'annuaire (Directory Service Access)", "AuditDSAccess"),
+    "0cce923c": ("Modification du service d'annuaire (Directory Service Changes)", "AuditDSAccess"),
+    "0cce9215": ("Ouverture de session (Logon)", "AuditLogonEvents"),
+    "0cce921b": ("Ouverture de session spéciale (Special Logon)", "AuditLogonEvents"),
+    "0cce922f": ("Modification de la stratégie d'audit (Audit Policy Change)", "AuditPolicyChange"),
+    "0cce9228": ("Utilisation de privilèges sensibles (Sensitive Privilege Use)", "AuditPrivilegeUse"),
+}
+
+
+def audit_csv_success(text: str) -> set[str]:
+    """Subcategory GUID prefixes (lower) audited for success in an audit.csv (Setting Value 1 = success, 3 = success and failure)."""
+    import csv
+    import io
+    out = set()
+    for row in csv.DictReader(io.StringIO(text)):
+        guid = (row.get("Subcategory GUID") or "").strip().strip("{}").lower()
+        try:
+            value = int((row.get("Setting Value") or "").strip())
+        except ValueError:
+            continue
+        if guid.endswith(AUDIT_SUFFIX) and value & 1:
+            out.add(guid[:8])
+    return out
+
+
+@register
+class DcAuditPolicy(_GpoSettingsCheck):
+    id = "ADS-GPO-021"
+    title = "Stratégie d'audit des contrôleurs de domaine incomplète"
+    severity = "medium"
+    gpmc_path = ("Configuration ordinateur > Stratégies > Paramètres Windows > Paramètres de sécurité > Configuration avancée de la stratégie d'audit "
+                 "(GPO liée à l'OU Domain Controllers)")
+    description = "Des sous-catégories d'audit essentielles ne sont auditées (en succès) par aucune GPO appliquée aux contrôleurs de domaine."
+    technical_details = ("Sous-catégories attendues : validation des identifiants, authentification et tickets Kerberos, gestion des comptes et groupes, "
+                         "accès et modifications de l'annuaire, ouvertures de session, modification de la stratégie d'audit, utilisation de privilèges sensibles. "
+                         "Sources lues : audit.csv (audit avancé) et [Event Audit] de GptTmpl.inf (audit hérité) des GPO actives liées au domaine ou à "
+                         "l'OU Domain Controllers. Limite : la précédence complète entre GPO n'est pas recalculée.")
+    risk = "Les attaques sur l'annuaire (DCSync, modification de groupes, Kerberoasting) ne laissent aucune trace exploitable."
+    business_risk = "Détection et investigation d'incident impossibles sur le cœur de l'identité."
+    detection = "Sous-catégorie absente (ou sans succès) de toutes les GPO actives visant les DC, et catégorie héritée correspondante non auditée."
+    recommendation = "Configurer l'audit avancé recommandé par Microsoft pour les DC et collecter les journaux dans le SIEM."
+    references = [GPO_REF, {"title": "Advanced security audit policy settings (Microsoft Learn)",
+                            "url": "https://learn.microsoft.com/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/advanced-security-audit-policy-settings"}]
+    regression_risk = "Faible : volume de journaux accru (dimensionner le journal Sécurité)."
+    validation_procedure = "auditpol /get /category:* sur un DC : les sous-catégories listées sont auditées en succès."
+
+    def evaluate(self, ctx):
+        from ..gpo_parse import PolicyParseError, b64, decode_text
+        targets = {ctx.dc_ou_dn, (ctx.domain.distinguished_name or "").lower()}
+        files = {f.gpo_id.lower(): f for f in ctx.snapshot.gpo_settings}
+        covered: set[str] = set()
+        legacy: set[str] = set()
+        sources = []
+        for g in self.active(ctx):
+            if not any(t.lower() in targets for t in g.links):
+                continue
+            f = files.get(g.gpo_id)
+            if f and f.machine_audit_csv:
+                try:
+                    found = audit_csv_success(decode_text(b64(f.machine_audit_csv) or b""))
+                except PolicyParseError as exc:
+                    g.errors.append(f"audit.csv : {exc}")
+                    found = set()
+                if found:
+                    covered |= found
+                    sources.append(g.name)
+            for key, value in g.inf_values("Event Audit"):
+                try:
+                    if int(value) & 1:
+                        legacy.add(key)
+                        sources.append(g.name)
+                except ValueError:
+                    continue
+        objs = []
+        for prefix, (label, cat) in AUDIT_SUBCATEGORIES.items():
+            if prefix not in covered and cat not in legacy:
+                objs.append(ObjectFinding(name="Domain Controllers", object_type="organizationalUnit", distinguished_name=ctx.dc_ou_dn or None,
+                                          attribute=label, current_value="non audité en succès", recommended_value="Succès (et échec)",
+                                          details={"subcategory_guid": "{" + prefix + AUDIT_SUFFIX + "}", "legacy_category": cat}))
+        return self.outcome(ctx, objs, audit_sources=sorted(set(sources)))
+
+    def remediation(self, obj, ctx):
+        body = f"""
+# Sur un DC : état effectif de l'audit
+auditpol /get /category:*
+# GPO des contrôleurs de domaine > {comment_safe(self.gpmc_path)}
+#   Sous-catégorie : {comment_safe(str(obj.attribute))} ({comment_safe(str(obj.details.get('subcategory_guid')))}) -> Succès (et Échec)
+# Activer aussi « Audit : force les paramètres de sous-catégorie de stratégie d'audit » pour que l'audit avancé prime sur l'audit hérité.
+"""
+        return manual_step(self.id, f"Auditer « {obj.attribute} » sur les DC", obj.distinguished_name or obj.name, body, risk="low", modules=(),
+                           prerequisites=["Taille du journal Sécurité des DC adaptée (ou transfert vers un SIEM)."],
+                           explanation=[{"command": "auditpol /get /category:*", "explanation": "Affiche la stratégie d'audit effective du DC."}])
+
+
+# --------------------------------------------------------------------------- display specifiers
+@register
+class DisplaySpecifierCommands(_GpoSettingsCheck):
+    id = "ADS-GPO-022"
+    title = "Menus contextuels de l'annuaire lançant un programme externe"
+    severity = "medium"
+    requires = ("domain",)
+    collection_commands = ["Get-ADObject -SearchBase CN=DisplaySpecifiers,<Configuration> -Properties adminContextMenu, shellContextMenu"]
+    gpmc_path = "CN=DisplaySpecifiers,CN=Configuration (ADSI Edit)"
+    description = ("Un display specifier ajoute aux consoles d'administration (ou à l'Explorateur) une commande de menu contextuel exécutant "
+                   "un programme situé hors de SYSVOL / NETLOGON.")
+    technical_details = ("Les attributs adminContextMenu / shellContextMenu acceptent des valeurs « <ordre>,<libellé>,<commande> ». La commande s'exécute "
+                         "sous l'identité de l'administrateur qui clique sur le menu : si le programme est modifiable par un tiers ou hébergé hors du domaine, "
+                         "c'est une exécution de code sous un compte privilégié.")
+    risk = "Exécution de code avec les droits d'un administrateur utilisant les consoles AD."
+    business_risk = "Compromission de comptes privilégiés."
+    detection = "Valeur adminContextMenu/shellContextMenu à trois champs dont la commande n'est pas un chemin \\\\<domaine>\\(SYSVOL|NETLOGON)."
+    recommendation = "Supprimer la valeur si elle n'est pas justifiée, ou déplacer le programme dans SYSVOL avec des droits d'écriture réservés aux administrateurs."
+    references = [{"title": "Registering a static context menu item - display specifiers (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/windows/win32/ad/registering-a-static-context-menu-item"}]
+    regression_risk = "Faible : le menu personnalisé disparaît des consoles."
+    validation_procedure = "Plus aucune commande de menu pointant hors de SYSVOL."
+
+    def evaluate(self, ctx):
+        d = ctx.domain
+        if "display_specifier_commands" not in d.model_fields_set:
+            return CheckOutcome("not_evaluated", message="Display specifiers non collectés (collecteur antérieur).")
+        root = ctx.domain_name.lower()
+        objs = []
+        for m in d.display_specifier_commands:
+            parts = m.value.split(",", 2)
+            if len(parts) < 3:
+                continue
+            command = parts[2].strip().strip('"')
+            low = command.lower()
+            if re.match(r"^\\\\" + re.escape(root) + r"\\(sysvol|netlogon)\\", low):
+                continue
+            container = m.dn.split(",")[0][3:]
+            objs.append(ObjectFinding(name=container, object_type="displaySpecifier", distinguished_name=m.dn, attribute=m.attribute,
+                                      current_value=m.value, recommended_value="valeur supprimée ou programme dans SYSVOL",
+                                      details={"command": command, "menu": parts[1].strip()}))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        body = f"""
+Get-ADObject -Identity {dn} -Properties adminContextMenu, shellContextMenu | Select-Object -ExpandProperty {obj.attribute}
+# Commande ajoutée : {comment_safe(str(obj.details.get('command')))}
+# Après validation, retirer la valeur concernée (ADSI Edit, ou Set-ADObject -Remove @{{ {obj.attribute} = '<valeur exacte>' }}).
+"""
+        return manual_step(self.id, f"Retirer la commande de menu « {obj.details.get('menu')} »", obj.distinguished_name or obj.name, body,
+                           risk="low", prerequisites=["Identifier l'outil d'administration qui a ajouté ce menu."],
+                           explanation=[{"command": "Get-ADObject -Properties adminContextMenu", "explanation": "Affiche les valeurs de menu actuelles."}])
+
+
+# --------------------------------------------------------------------------- write access on scripts / deployed files
+@register
+class WritableDeployedFiles(Check):
+    id = "ADS-GPO-023"
+    title = "Scripts ou fichiers déployés modifiables par des comptes non privilégiés"
+    category = "gpo"
+    severity = "high"
+    description = ("Un script exécuté par GPO ou par l'attribut scriptPath, ou un fichier source copié par les préférences GPO, peut être modifié "
+                   "(ou appartient à) un compte non privilégié.")
+    technical_details = ("Le contenu de ces fichiers s'exécute sur toutes les machines ou pour tous les utilisateurs visés (souvent en SYSTEM au démarrage). "
+                         "Un droit d'écriture, de modification de DACL ou de prise de possession accordé à un compte ordinaire est donc une exécution de code "
+                         "à grande échelle. Seuls les droits d'écriture sont collectés (Get-Acl).")
+    risk = "Exécution de code sur l'ensemble des postes ou sous l'identité de tous les utilisateurs, dont les administrateurs."
+    business_risk = "Compromission en masse, voire du domaine."
+    detection = "ACE Allow portant un droit d'écriture (écriture, ajout, suppression, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE/ALL) pour un SID hors Tier 0, ou propriétaire hors Tier 0."
+    recommendation = "Restreindre l'écriture aux administrateurs du domaine ; déplacer les fichiers dans SYSVOL / NETLOGON si nécessaire."
+    references = [GPO_REF]
+    requires = ("file_acls",)
+    collection_commands = ["Get-Acl <script ou fichier référencé par scripts.ini, psscripts.ini, Files.xml ou scriptPath>"]
+    regression_risk = "Faible : seuls les droits d'écriture des comptes non privilégiés sont retirés."
+    validation_procedure = "Get-Acl : plus aucune ACE d'écriture pour un compte non privilégié, propriétaire Tier 0."
+
+    def evaluate(self, ctx):
+        objs = []
+        for fa in ctx.snapshot.deployed_file_acls:
+            if not fa.exists:
+                continue
+            name = fa.path.replace("/", "\\").rstrip("\\").split("\\")[-1]
+            writers = [a for a in fa.aces if a.type == "Allow" and a.trustee_sid not in ctx.privileged_sids]
+            for a in writers:
+                objs.append(ObjectFinding(name=name, object_type=fa.kind, attribute=f"ACE {a.trustee or a.trustee_sid}", current_value=a.rights,
+                                          recommended_value="lecture seule", sid=a.trustee_sid,
+                                          details={"path": fa.path, "source": fa.source, "inherited": a.is_inherited,
+                                                   "broad": ctx.broad_principal_name(a.trustee_sid) is not None}))
+            if fa.owner_sid and fa.owner_sid not in ctx.privileged_sids:
+                objs.append(ObjectFinding(name=name, object_type=fa.kind, attribute="propriétaire", current_value=fa.owner_sid,
+                                          recommended_value="Administrators / Domain Admins", sid=fa.owner_sid,
+                                          details={"path": fa.path, "source": fa.source}))
+        sev = "critical" if any(o.details.get("broad") for o in objs) else None
+        return CheckOutcome("fail" if objs else "pass", objs, severity_override=sev,
+                            evidence={"files_analysed": len(ctx.snapshot.deployed_file_acls)})
+
+    def remediation(self, obj, ctx):
+        path = str(obj.details.get("path"))
+        valid = q(path, "path") if len(path) < 1000 else None
+        body = f"""
+# Fichier : {comment_safe(path)} (référencé par {comment_safe(str(obj.details.get('source')))})
+Get-Acl -LiteralPath {valid or "'<chemin>'"} | Format-List Owner, AccessToString
+# Retirer l'écriture au principal concerné et réattribuer la propriété, par exemple :
+#   icacls "<chemin>" /remove:g <compte>   puis   icacls "<chemin>" /setowner "Administrators"
+# Si l'ACE est héritée, corriger le dossier parent.
+"""
+        return manual_step(self.id, f"Restreindre l'écriture sur {obj.name}", path, body, risk="medium", modules=(),
+                           prerequisites=["Vérifier que le contenu du fichier n'a pas déjà été modifié (comparer avec une version de référence)."],
+                           explanation=[{"command": "Get-Acl -LiteralPath", "explanation": "Affiche le propriétaire et les droits actuels du fichier."}])

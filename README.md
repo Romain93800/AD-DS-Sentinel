@@ -3,7 +3,7 @@
 Plateforme d'audit, de supervision et de remédiation de la sécurité Active Directory.
 
 * **Collecte en lecture seule** (PowerShell, module ActiveDirectory / GroupPolicy, LDAP/ADSI) → snapshot JSON versionné.
-* **Moteur d'analyse modulaire** : 127 contrôles (124 implémentés) en 8 catégories, dont les GPO (contenu des stratégies), ADCS (ESC1-4, ESC9) et les RODC, chacun avec preuves, objets concernés, recommandations et références. Couverture PingCastle détaillée dans [docs/PINGCASTLE_COVERAGE.md](docs/PINGCASTLE_COVERAGE.md).
+* **Moteur d'analyse modulaire** : 137 contrôles (134 implémentés) en 8 catégories, dont les GPO (contenu des stratégies), ADCS (ESC1-4, ESC9) et les RODC, chacun avec preuves, objets concernés, recommandations et références. Couverture PingCastle détaillée dans [docs/PINGCASTLE_COVERAGE.md](docs/PINGCASTLE_COVERAGE.md).
 * **Centre de remédiation** : scripts PowerShell générés pour chaque objet, explication commande par commande, rollback, vérification, approbation (quatre yeux), exécution contrôlée et journalisée.
 * **Rapports** exécutif / technique (HTML imprimable en PDF), CSV, JSON ; comparaison entre audits.
 

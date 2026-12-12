@@ -38,6 +38,23 @@ class CollectorInfo(_M):
     finished_at: datetime | None = None
 
 
+class PartitionBackup(_M):
+    partition: str
+    last_backup: datetime | None = None   # originating time of dSASignature (None = never backed up, if read)
+    read: bool = True
+
+
+class NamedObject(_M):
+    name: str
+    dn: str
+
+
+class DisplaySpecifierCommand(_M):
+    dn: str
+    attribute: str   # adminContextMenu | shellContextMenu
+    value: str       # "<order>,<menu text>,<command>"
+
+
 class Domain(_M):
     dns_root: str
     netbios_name: str | None = None
@@ -55,6 +72,10 @@ class Domain(_M):
     laps_legacy_schema: bool | None = None
     laps_windows_schema: bool | None = None
     java_schema: bool | None = None   # RFC 2713 javaClassName attribute present in the schema
+    smartcard_pwd_rotation: bool | None = None   # msDS-ExpirePasswordsOnSmartCardOnlyAccounts
+    backups: list[PartitionBackup] = Field(default_factory=list)
+    migration_groups: list[NamedObject] = Field(default_factory=list)     # groups named *$$$ (sIDHistory migration)
+    display_specifier_commands: list[DisplaySpecifierCommand] = Field(default_factory=list)
     sysvol_replication: str | None = None  # DFSR | FRS | None (unknown)
     dfsr_migration_state: int | None = None
 
@@ -284,6 +305,9 @@ class GpoSettingsFiles(_M):
     machine_psscripts: str | None = None     # Machine\Scripts\psscripts.ini
     user_scripts: str | None = None          # User\Scripts\scripts.ini (logon/logoff)
     user_psscripts: str | None = None        # User\Scripts\psscripts.ini
+    machine_audit_csv: str | None = None     # Machine\Microsoft\Windows NT\Audit\audit.csv (advanced audit policy)
+    machine_files: str | None = None         # Machine\Preferences\Files\Files.xml
+    user_files: str | None = None            # User\Preferences\Files\Files.xml
 
 
 class GppPassword(_M):
@@ -356,6 +380,25 @@ class CertTemplate(_M):
     acl: ObjectAcl | None = None
 
 
+class FileAce(_M):
+    trustee_sid: str
+    trustee: str | None = None
+    rights: str
+    mask: int | None = None
+    type: str = "Allow"
+    is_inherited: bool = False
+
+
+class FileAcl(_M):
+    """NTFS ACL (write-capable ACEs only) of a script or file executed / deployed by GPO or scriptPath."""
+    path: str
+    kind: Literal["script", "file"]
+    source: str            # gpo:<id> | user:<sam>
+    exists: bool = True
+    owner_sid: str | None = None
+    aces: list[FileAce] = Field(default_factory=list)
+
+
 class Site(_M):
     name: str
     dn: str | None = None
@@ -407,6 +450,7 @@ class Snapshot(_M):
     cert_templates: list[CertTemplate] = Field(default_factory=list)
     cert_stores: list[CertStore] = Field(default_factory=list)
     dns_zone_acls: list[ObjectAcl] = Field(default_factory=list)
+    deployed_file_acls: list[FileAcl] = Field(default_factory=list)
     sites: list[Site] = Field(default_factory=list)
     subnets: list[Subnet] = Field(default_factory=list)
     replication_failures: list[ReplicationFailure] = Field(default_factory=list)

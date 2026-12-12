@@ -82,7 +82,9 @@ function Get-ADSGpoSettings {
     if (-not (Test-Path -LiteralPath $root)) { throw "SYSVOL inaccessible : $root" }
     $files = [ordered]@{ gpttmpl = 'Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf'; machine_registry_pol = 'Machine\Registry.pol'
         machine_scripts = 'Machine\Scripts\scripts.ini'; machine_psscripts = 'Machine\Scripts\psscripts.ini'
-        user_scripts = 'User\Scripts\scripts.ini'; user_psscripts = 'User\Scripts\psscripts.ini' }
+        user_scripts = 'User\Scripts\scripts.ini'; user_psscripts = 'User\Scripts\psscripts.ini'
+        machine_audit_csv = 'Machine\Microsoft\Windows NT\Audit\audit.csv'
+        machine_files = 'Machine\Preferences\Files\Files.xml'; user_files = 'User\Preferences\Files\Files.xml' }
     $list = New-Object System.Collections.ArrayList
     foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction Stop | Where-Object { $_.Name -match '^\{[0-9A-Fa-f-]{36}\}$' })) {
         $entry = [ordered]@{ gpo_id = $dir.Name.Trim('{}').ToLower() }
@@ -122,4 +124,70 @@ function Get-ADSGppPasswords {
         } catch { Write-ADSWarning "Lecture $file : $($_.Exception.Message)" }
     }
     return [ordered]@{ gpp_passwords = $found.ToArray(); __count = $found.Count }
+}
+
+function Get-ADSDeployedFileAcls {
+    <#
+    .SYNOPSIS  NTFS ACL of the scripts and files that Group Policy and logon scripts execute or deploy.
+    .NOTES     Read-only (Get-Acl). Sources: scripts.ini / psscripts.ini of every GPO (relative paths resolved in the GPO
+               Scripts\{Section} folder), fromPath of GPP Files.xml, and the scriptPath attribute of users (relative to NETLOGON).
+               Pure read rights are dropped; at most 2000 files.
+    #>
+    $d = Get-ADDomain @script:ADParams
+    $dns = $d.DNSRoot
+    $policies = "\\$dns\SYSVOL\$dns\Policies"
+    if (-not (Test-Path -LiteralPath $policies)) { throw "SYSVOL inaccessible : $policies" }
+    $targets = [ordered]@{}
+    foreach ($dir in @(Get-ChildItem -LiteralPath $policies -Directory | Where-Object { $_.Name -match '^\{[0-9A-Fa-f-]{36}\}$' })) {
+        $gpo = $dir.Name.Trim('{}').ToLower()
+        foreach ($scope in @('Machine', 'User')) {
+            foreach ($ini in @('scripts.ini', 'psscripts.ini')) {
+                $file = Join-Path $dir.FullName "$scope\Scripts\$ini"
+                if (-not (Test-Path -LiteralPath $file)) { continue }
+                $section = $null
+                foreach ($line in @(Get-Content -LiteralPath $file -ErrorAction SilentlyContinue)) {
+                    if ($line -match '^\s*\[(\w+)\]') { $section = $Matches[1]; continue }
+                    if ($line -match '^\s*\d+CmdLine=(.+)$') {
+                        $cmd = $Matches[1].Trim().Trim('"')
+                        $path = if ($cmd.StartsWith('\\')) { $cmd } elseif ($section) { Join-Path $dir.FullName "$scope\Scripts\$section\$cmd" } else { $null }
+                        if ($path -and -not $targets.Contains($path)) { $targets[$path] = [ordered]@{ kind = 'script'; source = "gpo:$gpo" } }
+                    }
+                }
+            }
+            $files = Join-Path $dir.FullName "$scope\Preferences\Files\Files.xml"
+            if (Test-Path -LiteralPath $files) {
+                try {
+                    [xml]$x = Get-Content -LiteralPath $files -Raw -ErrorAction Stop
+                    foreach ($n in $x.SelectNodes('//Properties[@fromPath]')) {
+                        $p = $n.GetAttribute('fromPath')
+                        if ($p -and $p.StartsWith('\\') -and -not $targets.Contains($p)) { $targets[$p] = [ordered]@{ kind = 'file'; source = "gpo:$gpo" } }
+                    }
+                } catch { Write-ADSWarning "Lecture $files : $($_.Exception.Message)" }
+            }
+        }
+    }
+    foreach ($u in @(Get-ADUser @script:ADParams -LDAPFilter '(scriptPath=*)' -Properties scriptPath)) {
+        $sp = [string]$u.scriptPath
+        $path = if ($sp.StartsWith('\\')) { $sp } else { Join-Path "\\$dns\NETLOGON" $sp }
+        if (-not $targets.Contains($path)) { $targets[$path] = [ordered]@{ kind = 'script'; source = "user:$($u.SamAccountName)" } }
+    }
+    $writeMask = 0x500D0116   # WriteData, AppendData, WriteEA, WriteAttributes, Delete, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE
+    $out = New-Object System.Collections.ArrayList
+    foreach ($path in @($targets.Keys | Select-Object -First 2000)) {
+        try {
+            if (-not (Test-Path -LiteralPath $path)) { [void]$out.Add([ordered]@{ path = $path; kind = $targets[$path].kind; source = $targets[$path].source; exists = $false; owner_sid = $null; aces = @() }); continue }
+            $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+            $aces = @(foreach ($r in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+                $mask = [int64]$r.FileSystemRights
+                if (($mask -band $writeMask) -eq 0) { continue }
+                $sid = $r.IdentityReference.Value
+                [ordered]@{ trustee_sid = $sid; trustee = Resolve-ADSSidName $sid; rights = $r.FileSystemRights.ToString(); mask = $mask
+                    type = $r.AccessControlType.ToString(); is_inherited = [bool]$r.IsInherited }
+            })
+            [void]$out.Add([ordered]@{ path = $path; kind = $targets[$path].kind; source = $targets[$path].source; exists = $true
+                    owner_sid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; aces = $aces })
+        } catch { Write-ADSWarning "ACL $path : $($_.Exception.Message)" }
+    }
+    if ($targets.Count -gt 2000) { Write-ADSWarning "$($targets.Count) fichiers référencés : seuls les 2000 premiers sont analysés" }
+    return [ordered]@{ deployed_file_acls = $out.ToArray(); __count = $out.Count }
 }

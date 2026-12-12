@@ -103,7 +103,7 @@ REAL_CMDLETS = {
     "Get-ADDomain", "Get-Content", "ConvertFrom-Json", "ConvertTo-Json", "Select-Object", "Where-Object", "ForEach-Object",
     "Sort-Object", "New-Object", "Set-StrictMode", "Get-Acl", "Out-Null", "Get-Credential", "New-KrbtgtKeys", "Remove-ADObject", "Reset-ComputerMachinePassword", "Test-Connection",
     "Get-GPOReport", "New-GPO", "Set-GPRegistryValue", "New-GPLink", "Get-ADOrganizationalUnit", "Set-ADOrganizationalUnit",
-    "Get-DnsServerResourceRecord", "Set-ADAccountPassword", "Get-ChildItem",  # Microsoft script (github.com/microsoft/New-KrbtgtKeys.ps1)
+    "Get-DnsServerResourceRecord", "Set-ADAccountPassword", "Get-ChildItem", "Format-List",  # Microsoft script (github.com/microsoft/New-KrbtgtKeys.ps1)
    
 }
 

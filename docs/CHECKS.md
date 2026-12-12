@@ -27,6 +27,9 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-ACC-016 | UPN en collision avec le nom d'un autre compte | medium | users, computers | ✅ |
 | ADS-ACC-017 | Ordinateurs dont le dNSHostName ne correspond pas au nom | medium | computers, domain_controllers | ✅ |
 | ADS-ACC-018 | Mot de passe LAPS lisible par l'utilisateur qui a joint l'ordinateur | medium | computers | ✅ |
+| ADS-ACC-019 | Comptes à carte à puce obligatoire dont le hash n'est jamais renouvelé | medium | users | ✅ |
+| ADS-ACC-020 | Rotation automatique des secrets des comptes à carte à puce désactivée | low | users, domain | ✅ |
+| ADS-ACC-021 | Groupe d'audit de migration sIDHistory (« $$$ ») encore présent | low | domain | ✅ |
 
 ## Kerberos
 
@@ -88,7 +91,10 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-GPO-017 | Chemins UNC durcis (SYSVOL / NETLOGON) affaiblis par GPO | medium | gpos, gpo_settings | ✅ |
 | ADS-GPO-018 | WSUS configuré en HTTP | medium | gpos, gpo_settings | ✅ |
 | ADS-GPO-019 | Aucune GPO n'interdit aux administrateurs du domaine l'ouverture de session sur les postes et serveurs | medium | gpos, gpo_settings | ✅ |
-| ADS-GPO-020 | Scripts de démarrage ou d'ouverture de session hébergés hors du domaine | medium | gpos, gpo_settings, computers | ✅ |
+| ADS-GPO-020 | Scripts et fichiers déployés par GPO hébergés hors du domaine | medium | gpos, gpo_settings, computers | ✅ |
+| ADS-GPO-021 | Stratégie d'audit des contrôleurs de domaine incomplète | medium | gpos, gpo_settings | ✅ |
+| ADS-GPO-022 | Menus contextuels de l'annuaire lançant un programme externe | medium | domain | ✅ |
+| ADS-GPO-023 | Scripts ou fichiers déployés modifiables par des comptes non privilégiés | high | file_acls | ✅ |
 
 ## Permissions Active Directory
 
@@ -105,6 +111,7 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-ACL-009 | Chemins d'escalade de privilèges indirects (multi-sauts) | high | — | ⛔ Non implémenté |
 | ADS-ACL-010 | Groupes d'opérateurs exclus de la protection AdminSDHolder (dSHeuristics) | medium | domain | ✅ |
 | ADS-ACL-011 | Unités d'organisation non protégées contre la suppression accidentelle | low | acls, ous | ✅ |
+| ADS-ACL-012 | Key Admins / Enterprise Key Admins en contrôle total sur la racine du domaine | high | acls | ✅ |
 
 ## Infrastructure
 
@@ -134,6 +141,9 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-INF-022 | Extension de schéma Java (RFC 2713) présente | low | domain | ✅ |
 | ADS-INF-023 | Transferts de zone DNS autorisés vers n'importe quel serveur | medium | dns | ✅ |
 | ADS-INF-024 | Tout utilisateur peut créer des enregistrements DNS (zones intégrées à AD) | medium | dns_acls | ✅ |
+| ADS-INF-025 | Comptes de cluster dont le mot de passe n'est plus renouvelé | low | computers | ✅ |
+| ADS-INF-026 | Clé Kerberos du compte d'authentification unique Microsoft Entra non renouvelée | medium | computers | ✅ |
+| ADS-INF-027 | Sauvegarde de l'annuaire absente ou trop ancienne | high | domain | ✅ |
 
 ## Comptes et groupes privilégiés
 
@@ -172,4 +182,4 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-PKI-007 | Autorité acceptant des noms alternatifs arbitraires (EDITF_ATTRIBUTESUBJECTALTNAME2, ESC6) | critical | adcs | ⛔ Non implémenté |
 | ADS-PKI-008 | Inscription web ADCS en HTTP / NTLM relayable (ESC8) | high | adcs | ⛔ Non implémenté |
 
-**Total : 127 contrôles, 124 implémentés.**
+**Total : 137 contrôles, 134 implémentés.**

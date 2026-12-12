@@ -99,6 +99,22 @@ SeDenyNetworkLogonRight = *{SID}-512
     return {"gpo_id": TIER_ID, "gpttmpl": inf_b64(inf)}
 
 
+DDCP_ID = "6ac1786c-016f-11d2-945f-00c04fb984f9"
+AUDIT_ROWS = {"0cce923f": "Credential Validation", "0cce9242": "Kerberos Authentication Service",
+              "0cce9240": "Kerberos Service Ticket Operations", "0cce9236": "Computer Account Management",
+              "0cce9237": "Security Group Management", "0cce9235": "User Account Management", "0cce923b": "Directory Service Access",
+              "0cce923c": "Directory Service Changes", "0cce9215": "Logon", "0cce921b": "Special Logon", "0cce922f": "Audit Policy Change",
+              "0cce9228": "Sensitive Privilege Use"}
+
+
+def audit_csv(skip=()) -> str:
+    lines = ["Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value"]
+    for g, name in AUDIT_ROWS.items():
+        if g not in skip:
+            lines.append(f",System,Audit {name},{{{g}-69ae-11d9-bed3-505054503030}},Success and Failure,,3")
+    return base64.b64encode(("\n".join(lines) + "\n").encode("utf-8")).decode()
+
+
 def ddp_settings(ps_logging: bool = True) -> dict:
     inf = rf"""[Unicode]
 Unicode=yes
@@ -151,7 +167,7 @@ def modules_ok(*names):
 
 
 ALL_MODULES = ("domain", "password_policy", "domain_controllers", "users", "computers", "service_accounts", "privileged_groups",
-               "trusts", "ous", "gpos", "gpo_settings", "gpp", "acls", "adcs", "sites", "replication", "dns", "dns_acls")
+               "trusts", "ous", "gpos", "gpo_settings", "gpp", "acls", "adcs", "sites", "replication", "dns", "dns_acls", "file_acls")
 
 
 def hardened_lab() -> dict[str, Any]:
@@ -197,7 +213,13 @@ def hardened_lab() -> dict[str, Any]:
                    "domain_mode": "Windows2025Domain", "forest_mode": "Windows2025Forest", "pdc_emulator": "dc01.lab.local",
                    "configuration_dn": f"CN=Configuration,{DOM}", "machine_account_quota": 0, "ds_heuristics": None,
                    "recycle_bin_enabled": True, "tombstone_lifetime": 180, "laps_legacy_schema": False,
-                   "laps_windows_schema": True, "java_schema": False, "sysvol_replication": "DFSR", "dfsr_migration_state": None},
+                   "laps_windows_schema": True, "java_schema": False, "sysvol_replication": "DFSR", "dfsr_migration_state": None,
+                   "smartcard_pwd_rotation": True, "migration_groups": [],
+                   "backups": [{"partition": nc, "last_backup": RECENT, "read": True}
+                               for nc in (DOM, f"CN=Configuration,{DOM}", f"CN=Schema,CN=Configuration,{DOM}")],
+                   "display_specifier_commands": [{"dn": f"CN=user-Display,CN=409,CN=DisplaySpecifiers,CN=Configuration,{DOM}",
+                                                   "attribute": "adminContextMenu",
+                                                   "value": "3,&Fiche RH,\\\\lab.local\\NETLOGON\\tools\\fiche.exe"}]},
         "password_policy": {"min_length": 14, "complexity_enabled": True, "reversible_encryption": False, "lockout_threshold": 10,
                             "lockout_duration_minutes": 15, "lockout_observation_minutes": 15, "max_age_days": 365,
                             "min_age_days": 1, "history_count": 24},
@@ -216,8 +238,11 @@ def hardened_lab() -> dict[str, Any]:
                                                           "CN=Backup Operators,CN=Users," + DOM, "CN=Account Operators,CN=Users," + DOM,
                                                           "CN=Denied RODC Password Replication Group,CN=Users," + DOM],
                                          "revealed_users": [bob["dn"]], "krbtgt_link": rodc_krbtgt["dn"]}}],
-        "users": [admin, alice_adm, krbtgt, guest, bob, rodc_krbtgt],
-        "computers": [dc1, dc2, rodc1, ws1],
+        "users": [admin, alice_adm, krbtgt, guest, bob, rodc_krbtgt, user("sc-user", 1451 + 50, uac=0x200 | 0x40000)],
+        "computers": [dc1, dc2, rodc1, ws1,
+                      computer("SQLCLU", 1350, os="Windows Server 2022 Standard", ver="10.0 (20348)", ou="OU=Servers", last=OLD,
+                               spns=["MSClusterVirtualServer/SQLCLU", "MSClusterVirtualServer/sqlclu.lab.local"]),
+                      computer("AZUREADSSOACC", 1351, os=None, ver=None, ou="CN=Computers", last=None, laps_windows=False)],
         "service_accounts": [{"name": "gmsa-sql", "dn": f"CN=gmsa-sql,CN=Managed Service Accounts,{DOM}", "sid": f"{SID}-1401",
                               "kind": "gmsa", "enabled": True}],
         "privileged_groups": groups,
@@ -233,12 +258,21 @@ def hardened_lab() -> dict[str, Any]:
                                    "permission": "GpoEditDeleteModifySecurity"},
                                   {"trustee": "NT AUTHORITY\\Authenticated Users", "trustee_sid": "S-1-5-11",
                                    "trustee_type": "WellKnownGroup", "permission": "GpoApply"}]},
+                 {"id": DDCP_ID, "name": "Default Domain Controllers Policy", "status": "AllSettingsEnabled",
+                  "dn": f"CN={{{DDCP_ID.upper()}}},CN=Policies,CN=System,{DOM}",
+                  "links": [{"target_dn": f"OU=Domain Controllers,{DOM}", "enabled": True, "enforced": False}],
+                  "permissions": [{"trustee": "LAB\\Domain Admins", "trustee_sid": f"{SID}-512", "trustee_type": "Group",
+                                   "permission": "GpoEditDeleteModifySecurity"}]},
                  {"id": TIER_ID, "name": "Tier Restrictions", "status": "AllSettingsEnabled",
                   "dn": f"CN={{{TIER_ID.upper()}}},CN=Policies,CN=System,{DOM}",
                   "links": [{"target_dn": f"OU=Workstations,{DOM}", "enabled": True, "enforced": False}],
                   "permissions": [{"trustee": "LAB\\Domain Admins", "trustee_sid": f"{SID}-512", "trustee_type": "Group",
                                    "permission": "GpoEditDeleteModifySecurity"}]}],
-        "gpo_settings": [ddp_settings(), tier_settings()],
+        "gpo_settings": [ddp_settings(), tier_settings(), {"gpo_id": DDCP_ID, "machine_audit_csv": audit_csv()}],
+        "deployed_file_acls": [{"path": "\\\\lab.local\\NETLOGON\\logon.bat", "kind": "script", "source": f"gpo:{DDP_ID}", "exists": True,
+                                "owner_sid": "S-1-5-32-544",
+                                "aces": [{"trustee_sid": "S-1-5-32-544", "trustee": "BUILTIN\\Administrators", "rights": "FullControl",
+                                          "mask": 2032127, "type": "Allow", "is_inherited": True}]}],
         "gpp_passwords": [],
         "acls": [{"object_dn": DOM, "object_name": "lab.local", "object_type": "domain", "owner_sid": f"{SID}-512",
                   "aces": [ace(f"{SID}-512", "GenericAll"), ace("S-1-5-9", "ExtendedRight", object_type="1131f6ad-9c07-11d1-f79f-00c04fc2dcd2"),
@@ -461,6 +495,27 @@ MACHINE\System\CurrentControlSet\Services\LDAP\LDAPClientIntegrity=4,0
                                                "signature_oid": "1.2.840.113549.1.1.4", "key_algorithm": "RSA", "key_size": 2048,
                                                "key_exponent": 3, "not_after": "2031-01-01T00:00:00+00:00"}]})             # PKI-006 (high)
     # ACL-011: the Workstations OU (added above) has no deletion protection
+    # ---- PingCastle gap batch 5
+    s["users"].append(user("sc-old", 1219, uac=0x200 | 0x40000, pwd=VERY_OLD))                                  # ACC-019
+    s["domain"]["smartcard_pwd_rotation"] = False                                                                # ACC-020
+    s["domain"]["migration_groups"] = [{"name": "LAB$$$", "dn": f"CN=LAB$$$,CN=Users,{DOM}"}]                  # ACC-021
+    s["acls"][0]["aces"].append(ace(f"{SID}-527", "GenericAll"))                                                 # ACL-012 (adprep 2016 ACE)
+    s["acls"][0]["aces"].append(ace(f"{SID}-1120", "WriteDacl", "LAB\\Exchange Windows Permissions"))         # ACL-001 (Exchange context)
+    s["computers"].append(computer("OLDCLU", 1352, ou="OU=Servers", spns=["MSClusterVirtualServer/OLDCLU"], pwd_last_set=OLD))  # INF-025
+    sso = next(c for c in s["computers"] if c["name"] == "AZUREADSSOACC")
+    sso["pwd_last_set"] = OLD                                                                                    # INF-026
+    s["domain"]["backups"][0]["last_backup"] = OLD                                                               # INF-027
+    s["domain"]["backups"][2]["last_backup"] = None                                                              # INF-027 (never)
+    s["gpo_settings"].append({"gpo_id": DDCP_ID, "machine_audit_csv": audit_csv(skip=("0cce923c", "0cce9240"))})  # GPO-021
+    s["domain"]["display_specifier_commands"].append({"dn": f"CN=computer-Display,CN=409,CN=DisplaySpecifiers,CN=Configuration,{DOM}",
+                                                      "attribute": "adminContextMenu",
+                                                      "value": "4,&Inventaire,\\\\tools.partner.local\\share\\inv.exe"})  # GPO-022
+    s["deployed_file_acls"].append({"path": f"\\\\lab.local\\SYSVOL\\lab.local\\Policies\\{{{DDP_ID.upper()}}}\\Machine\\Scripts\\Startup\\deploy.ps1",
+                                    "kind": "script", "source": f"gpo:{DDP_ID}", "exists": True, "owner_sid": f"{SID}-1210",
+                                    "aces": [{"trustee_sid": "S-1-5-11", "trustee": "NT AUTHORITY\\Authenticated Users", "rights": "Modify, Synchronize",
+                                              "mask": 1245631, "type": "Allow", "is_inherited": False}]})              # GPO-023 (critical)
+    s["gpo_settings"][1]["machine_files"] = base64.b64encode(
+        '<?xml version="1.0" encoding="utf-8"?><Files><File name="agent.msi"><Properties action="U" fromPath="\\\\cdn.partner.local\\pkg\\agent.msi" targetPath="C:\\Temp\\agent.msi"/></File></Files>'.encode("utf-8")).decode()  # GPO-020 (Files.xml)
     # GPO-006 (EnableMulticast=1), 008 (NoLMHash), 009 (ClearTextPassword), 010 (LmCompat 1), 011 (SeDebug Auth Users),
     # 012 (logon on DCs for Everyone), 013 (Domain Users in local Administrators), 014 (anonymous), 015 (LDAP client),
     # 016 (blank passwords), 017 (hardened paths), 018 (WSUS http)

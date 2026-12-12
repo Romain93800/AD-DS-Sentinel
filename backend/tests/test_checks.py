@@ -48,6 +48,10 @@ EXPECTED = {
     "ADS-PRV-017": {"Denied RODC Password Replication Group"}, "ADS-PRV-018": {"krbtgt_99999"}, "ADS-PRV-019": {"adm-alice"},
     "ADS-ACL-011": {"Workstations"}, "ADS-LDP-009": {"Domain Users"}, "ADS-INF-022": {"lab.local"}, "ADS-INF-023": {"lab.local"},
     "ADS-INF-024": {"lab.local"}, "ADS-GPO-019": {"lab.local"}, "ADS-GPO-020": {"Workstation Baseline", "scripted"},
+    # PingCastle gap batch 5
+    "ADS-ACC-019": {"sc-old"}, "ADS-ACC-020": {"lab.local"}, "ADS-ACC-021": {"LAB$$$"}, "ADS-ACL-012": {"lab.local"},
+    "ADS-INF-025": {"OLDCLU"}, "ADS-INF-026": {"AZUREADSSOACC"}, "ADS-INF-027": {"lab.local", "Schema"},
+    "ADS-GPO-021": {"Domain Controllers"}, "ADS-GPO-022": {"computer-Display"}, "ADS-GPO-023": {"deploy.ps1"},
 }
 
 
@@ -111,6 +115,7 @@ def test_severity_escalation(vuln):
     assert results["ADS-ACC-016"]["severity"] == "high"       # UPN collides with a Tier 0 account
     assert results["ADS-ACC-017"]["severity"] == "critical"   # dNSHostName of a DC on a user-created computer
     assert results["ADS-PKI-006"]["severity"] == "high"       # MD5 root + RSA exponent 3
+    assert results["ADS-GPO-023"]["severity"] == "critical"   # startup script writable by Authenticated Users
 
 
 def test_missing_data_never_creates_findings():
@@ -224,3 +229,31 @@ def test_fields_from_older_collectors_are_not_evaluated():
     results, _ = _run(data)
     assert results["ADS-INF-022"]["status"] == "not_evaluated"
     assert results["ADS-PRV-019"]["status"] == "not_evaluated"
+
+
+def test_dc_audit_accepts_legacy_policy_and_reports_exact_gaps(vuln):
+    results, _ = vuln
+    missing = {o["details"]["subcategory_guid"] for o in results["ADS-GPO-021"]["objects"]}
+    assert missing == {"{0cce923c-69ae-11d9-bed3-505054503030}", "{0cce9240-69ae-11d9-bed3-505054503030}"}
+    from .builders import DDCP_ID, inf_b64
+    data = hardened_lab()
+    for f in data["gpo_settings"]:
+        if f["gpo_id"] == DDCP_ID:   # replace advanced audit with legacy [Event Audit] categories
+            f["machine_audit_csv"] = None
+            f["gpttmpl"] = inf_b64("[Event Audit]\nAuditAccountLogon = 3\nAuditAccountManage = 1\nAuditDSAccess = 3\n"
+                                   "AuditLogonEvents = 3\nAuditPolicyChange = 1\nAuditPrivilegeUse = 3\n")
+    results, _ = _run(data)
+    assert results["ADS-GPO-021"]["status"] == "pass"
+
+
+def test_exchange_context_and_special_computers(vuln):
+    results, _ = vuln
+    r = results["ADS-ACL-001"]
+    assert any(o["details"].get("exchange_candidate") for o in r["objects"]) and "Exchange" in r["message"]
+    inactive = {o["name"] for o in results["ADS-INF-012"]["objects"]}
+    assert not inactive & {"SQLCLU", "OLDCLU", "AZUREADSSOACC"}   # cluster / SSO objects never judged by last logon
+
+
+def test_file_acls_missing_module_is_not_evaluated():
+    results, _ = _run(without_modules(vulnerable_lab(), "file_acls"))
+    assert results["ADS-GPO-023"]["status"] == "not_evaluated"

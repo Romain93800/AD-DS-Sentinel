@@ -21,6 +21,34 @@ function Get-ADSDomain {
         $dsh = Get-ADSProp $ds 'dSHeuristics'; $tsl = Get-ADSProp $ds 'tombstoneLifetime'
     } catch { Write-ADSWarning "Directory Service: $($_.Exception.Message)" }
 
+    # Rolling of NTLM secrets for smart-card-only accounts (domain functional level 2016, attribute described in MS-ADA2)
+    $scRotation = $null
+    try { $scRotation = Get-ADSProp (Get-ADObject @script:ADParams -Identity $d.DistinguishedName -Properties 'msDS-ExpirePasswordsOnSmartCardOnlyAccounts' -ErrorAction Stop) 'msDS-ExpirePasswordsOnSmartCardOnlyAccounts' }
+    catch { Write-ADSWarning "msDS-ExpirePasswordsOnSmartCardOnlyAccounts : $($_.Exception.Message)" }
+    if ($null -eq $scRotation -and (Test-ADSSchemaAttribute 'msDS-ExpirePasswordsOnSmartCardOnlyAccounts')) { $scRotation = $false }
+
+    # Last backup of each naming context: originating time of the dSASignature attribute (what repadmin /showbackup reads)
+    $backups = @()
+    foreach ($nc in @($d.DistinguishedName, $config, $root.schemaNamingContext)) {
+        try {
+            $m = Get-ADReplicationAttributeMetadata @script:ADParams -Object $nc -Properties dSASignature -ErrorAction Stop | Where-Object { $_.AttributeName -eq 'dSASignature' } | Select-Object -First 1
+            $backups += [ordered]@{ partition = $nc; last_backup = if ($m -and $m.Version -gt 0) { ConvertTo-ADSDate $m.LastOriginatingChangeTime } else { $null }; read = $true }
+        } catch { $backups += [ordered]@{ partition = $nc; last_backup = $null; read = $false }; Write-ADSWarning "dSASignature $nc : $($_.Exception.Message)" }
+    }
+
+    # Groups named <NetBIOS>$$$ are created for sIDHistory migrations (ADMT / DsAddSidHistory auditing) and must be removed afterwards
+    $migration = @()
+    try { $migration = @(Get-ADGroup @script:ADParams -LDAPFilter '(sAMAccountName=*$$$)' | ForEach-Object { [ordered]@{ name = $_.SamAccountName; dn = $_.DistinguishedName } }) }
+    catch { Write-ADSWarning "Groupes `$`$`$ : $($_.Exception.Message)" }
+
+    # Display specifiers: custom context-menu commands ("<order>,<menu text>,<command>")
+    $menus = @()
+    try {
+        $menus = @(Get-ADObject @script:ADParams -SearchBase "CN=DisplaySpecifiers,$config" -LDAPFilter '(|(adminContextMenu=*)(shellContextMenu=*))' -Properties adminContextMenu, shellContextMenu |
+            ForEach-Object { $o = $_; foreach ($a in @('adminContextMenu', 'shellContextMenu')) { foreach ($v in @(Get-ADSProp $o $a)) {
+                if ($v -and (([string]$v -split ',').Count -ge 3)) { [ordered]@{ dn = $o.DistinguishedName; attribute = $a; value = [string]$v } } } } })
+    } catch { Write-ADSWarning "DisplaySpecifiers : $($_.Exception.Message)" }
+
     $recycle = $null
     try {
         $feat = Get-ADOptionalFeature @script:ADParams -Filter "Name -eq 'Recycle Bin Feature'"
@@ -60,6 +88,10 @@ function Get-ADSDomain {
         laps_legacy_schema    = (Test-ADSSchemaAttribute 'ms-Mcs-AdmPwdExpirationTime')
         laps_windows_schema   = (Test-ADSSchemaAttribute 'msLAPS-PasswordExpirationTime')
         java_schema           = (Test-ADSSchemaAttribute 'javaClassName')
+        smartcard_pwd_rotation = $scRotation
+        backups               = $backups
+        migration_groups      = $migration
+        display_specifier_commands = $menus
         sysvol_replication    = $sysvol
         dfsr_migration_state  = $state
     }

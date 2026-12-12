@@ -4,7 +4,7 @@ from __future__ import annotations
 from ...collector.snapshot import Ace, ObjectAcl
 from ...powershell.literals import q
 from ...powershell.templates import wrap
-from ..base import AnalysisContext, Check, CheckOutcome, NotImplementedCheck, ObjectFinding, RemediationStep
+from ..base import AnalysisContext, Check, CheckOutcome, NotImplementedCheck, ObjectFinding, RemediationStep, sid_rid
 from ..registry import register
 from ._common import REF, manual_step
 
@@ -234,6 +234,17 @@ class DomainRootAcl(_AclCheck):
     business_risk = "Perte totale de contrôle de l'annuaire."
     detection = "ACE Allow, non héritée ou héritée, s'appliquant à l'objet domaine, octroyant un droit de contrôle à un SID hors Tier 0."
     recommendation = "Supprimer l'ACE ou la restreindre au strict besoin (délégation documentée)."
+
+    def evaluate(self, ctx):
+        out = super().evaluate(ctx)
+        for o in out.objects:
+            if "exchange" in (o.details.get("trustee") or "").lower():
+                # Exchange Windows Permissions / Exchange Trusted Subsystem with WriteDacl on the domain head (pre-2019 setups)
+                o.details["exchange_candidate"] = True
+        if any(o.details.get("exchange_candidate") for o in out.objects):
+            out.message = ((out.message + " ; ") if out.message else "") + \
+                "Droits Exchange sur la racine du domaine : appliquer les correctifs Exchange (mode split permissions / mises à jour de 2019) avant de retirer l'ACE."
+        return out
 
 
 @register
@@ -502,3 +513,49 @@ $ADS.compliant = ($ADS.after -eq $true)
             explanation=[{"command": "Set-ADOrganizationalUnit -ProtectedFromAccidentalDeletion $true",
                           "explanation": "Ajoute l'ACE de refus de suppression (Everyone) sur l'OU."}],
             changes=[{"object": target, "attribute": "ProtectedFromAccidentalDeletion", "before": False, "after": True}])
+
+
+@register
+class KeyAdminsFullControl(Check):
+    id = "ADS-ACL-012"
+    title = "Key Admins / Enterprise Key Admins en contrôle total sur la racine du domaine"
+    category = "permissions"
+    severity = "high"
+    description = "Une ACE GenericAll sur la racine du domaine est accordée à un SID se terminant par -526 (Key Admins) ou -527 (Enterprise Key Admins)."
+    technical_details = ("Un adprep /domainprep lancé depuis le média Windows Server 2016 accorde par erreur le contrôle total du domaine à Enterprise Key Admins "
+                         "(KB 4469393, KB 4033233) au lieu du seul droit d'écriture sur msDS-KeyCredentialLink. Dans un domaine enfant, l'ACE désigne même "
+                         "un SID -527 inexistant. Ces groupes ne sont pas protégés par AdminSDHolder.")
+    risk = "Un membre de Key Admins / Enterprise Key Admins peut s'octroyer DCSync et prendre le contrôle du domaine."
+    business_risk = "Compromission du domaine par un groupe peu surveillé."
+    detection = "ACE Allow GenericAll sur l'objet domaine pour un SID dont le RID est 526 ou 527."
+    recommendation = ("Placer le rôle d'émulateur PDC sur un DC Windows Server 2016 ou plus récent : la correction est alors appliquée automatiquement ; "
+                      "à défaut, remplacer l'ACE par ReadProperty/WriteProperty sur msDS-KeyCredentialLink.")
+    references = [{"title": "Domain-wide updates performed by adprep (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/windows-server/identity/ad-ds/deploy/domain-wide-updates"}]
+    requires = ("acls",)
+    collection_commands = [ACL_CMD]
+    regression_risk = "Faible : Windows Hello for Business n'a besoin que de l'écriture sur msDS-KeyCredentialLink."
+    validation_procedure = "Plus d'ACE GenericAll pour -526 / -527 sur la racine du domaine."
+
+    def evaluate(self, ctx):
+        objs = []
+        for acl in ctx.snapshot.acls:
+            if acl.object_type != "domain":
+                continue
+            for ace in acl.aces:
+                rights = {r.strip() for r in ace.rights.split(",")}
+                if ace.type == "Allow" and "GenericAll" in rights and sid_rid(ace.trustee_sid) in (526, 527):
+                    objs.append(ace_obj(acl, ace, "GenericAll (ACE adprep 2016)", ctx))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        body = """
+# Méthode recommandée (correction automatique) : héberger le rôle d'émulateur PDC sur un DC Windows Server 2016 ou plus récent.
+Get-ADDomain | Select-Object PDCEmulator
+Get-ADDomainController -Filter * | Select-Object HostName, OperatingSystem
+# Move-ADDirectoryServerOperationMasterRole -Identity <DC 2016+> -OperationMasterRole PDCEmulator
+# Puis relancer un audit : l'ACE GenericAll doit avoir disparu au profit d'une ACE limitée à msDS-KeyCredentialLink.
+"""
+        return manual_step(self.id, "Corriger l'ACE Key Admins de la racine du domaine", obj.distinguished_name or obj.name, body, risk="medium",
+                           prerequisites=["Disposer d'un DC Windows Server 2016 ou plus récent."],
+                           explanation=[{"command": "Get-ADDomain / Get-ADDomainController", "explanation": "Identifie le PDC actuel et les DC éligibles."}])

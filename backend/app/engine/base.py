@@ -299,6 +299,8 @@ DEFAULT_THRESHOLDS: dict[str, Any] = {
     "admincount_is_privileged": False,
     "computer_password_max_age_days": 90,
     "builtin_admin_recent_days": 35,
+    "smartcard_password_max_age_days": 365,
+    "backup_max_age_days": 7,
 }
 
 

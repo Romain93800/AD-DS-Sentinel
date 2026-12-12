@@ -874,3 +874,166 @@ class LapsReadableByJoiner(Check):
         step.verification_script = (step.verification_script or "").replace("ADS-ACL-008", self.id)
         step.prerequisites = step.prerequisites + ["Après le changement de propriétaire, vérifier qu'aucune ACE explicite n'accorde encore la lecture LAPS à l'ancien propriétaire."]
         return step
+
+
+@register
+class SmartcardStaleHash(Check):
+    id = "ADS-ACC-019"
+    title = "Comptes à carte à puce obligatoire dont le hash n'est jamais renouvelé"
+    category = "accounts"
+    severity = "medium"
+    description = "Comptes exigeant la carte à puce (SMARTCARD_REQUIRED) dont le secret NTLM n'a pas changé depuis « smartcard_password_max_age_days » jours."
+    technical_details = ("Lorsque la carte à puce est obligatoire, Windows génère un mot de passe aléatoire que personne ne connaît, mais son hash NT "
+                         "reste utilisable (pass-the-hash) et ne change jamais, sauf rotation automatique (niveau fonctionnel 2016) ou bascule manuelle du drapeau.")
+    risk = "Un hash volé une fois reste valable indéfiniment : accès permanent au compte sans la carte."
+    business_risk = "Persistance d'un attaquant sur des comptes réputés fortement protégés."
+    detection = "Compte activé, userAccountControl & 0x40000, pwdLastSet antérieur au seuil."
+    recommendation = "Renouveler le secret (désactiver puis réactiver « carte à puce requise ») et activer la rotation automatique (ADS-ACC-020)."
+    references = [REF["uac"]]
+    requires = ("users",)
+    collection_commands = [USER_CMD]
+    regression_risk = "Faible : la connexion par carte n'est pas affectée ; les sessions NTLM ouvertes devront se réauthentifier."
+    validation_procedure = "pwdLastSet récent et drapeau SMARTCARD_REQUIRED toujours positionné."
+
+    def evaluate(self, ctx):
+        limit = ctx.settings["smartcard_password_max_age_days"]
+        objs = []
+        for u in _enabled_users(ctx):
+            if has_flag(u.uac, UAC.SMARTCARD_REQUIRED):
+                age = ctx.days_since(u.pwd_last_set)
+                if age is None or age > limit:
+                    objs.append(user_obj(u, "pwdLastSet", u.pwd_last_set or "jamais", f"< {limit} jours", hash_age=fmt_days(age),
+                                         privileged=ctx.is_tier0(u.dn, u.sid)))
+        sev = "high" if any(o.details["privileged"] for o in objs) else None
+        return CheckOutcome("fail" if objs else "pass", objs, severity_override=sev, evidence={"threshold_days": limit})
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        cap = "Get-ADUser -Server $Server -Identity $Identity -Properties pwdLastSet, userAccountControl"
+        body = f"""
+$Identity = {dn}
+$Old = {cap}
+$ADS.before = [ordered]@{{ pwdLastSet = $Old.pwdLastSet; uac = $Old.userAccountControl }}
+Set-ADUser -Server $Server -Identity $Identity -SmartcardLogonRequired $false
+Set-ADUser -Server $Server -Identity $Identity -SmartcardLogonRequired $true
+$New = {cap}
+$ADS.after = [ordered]@{{ pwdLastSet = $New.pwdLastSet; uac = $New.userAccountControl }}
+$ADS.compliant = ([int64]$New.pwdLastSet -gt [int64]$Old.pwdLastSet) -and (($New.userAccountControl -band 0x40000) -ne 0)
+"""
+        verify = f"""
+$Identity = {dn}
+$New = {cap}
+$ADS.after = [ordered]@{{ pwdLastSet = $New.pwdLastSet; uac = $New.userAccountControl }}
+$ADS.compliant = (($New.userAccountControl -band 0x40000) -ne 0)
+"""
+        target = obj.distinguished_name or obj.name
+        title = f"Renouveler le secret NTLM du compte à carte à puce {obj.name}"
+        return RemediationStep(
+            title=title, risk="low",
+            prerequisites=["Le retour arrière n'a pas de sens ici : l'ancien secret ne doit pas être restauré.",
+                           "Prévenir le titulaire : les sessions ou applications utilisant NTLM devront se réauthentifier."],
+            script=wrap("remediation", self.id, title, target, body),
+            verification_script=wrap("verification", self.id, "Verify: " + title, target, verify),
+            explanation=[{"command": "Set-ADUser -SmartcardLogonRequired $false puis $true",
+                          "explanation": "La réactivation du drapeau génère un nouveau mot de passe aléatoire : le hash précédent devient inutilisable."}],
+            changes=[{"object": target, "attribute": "secret NTLM (pwdLastSet)", "before": obj.current_value, "after": "renouvelé"}])
+
+
+@register
+class SmartcardRotationDisabled(Check):
+    id = "ADS-ACC-020"
+    title = "Rotation automatique des secrets des comptes à carte à puce désactivée"
+    category = "accounts"
+    severity = "low"
+    description = "Des comptes exigent la carte à puce mais le domaine n'active pas la rotation automatique de leur secret NTLM."
+    technical_details = ("Au niveau fonctionnel Windows Server 2016, l'attribut msDS-ExpirePasswordsOnSmartCardOnlyAccounts du domaine fait expirer "
+                         "le secret des comptes à carte à puce selon la politique de mot de passe : les DC le renouvellent automatiquement.")
+    risk = "Les hashs des comptes à carte à puce restent valables indéfiniment."
+    business_risk = "Persistance d'un attaquant."
+    detection = "Au moins un compte activé avec SMARTCARD_REQUIRED ET msDS-ExpirePasswordsOnSmartCardOnlyAccounts différent de TRUE."
+    recommendation = "Passer le domaine au niveau fonctionnel 2016 puis activer msDS-ExpirePasswordsOnSmartCardOnlyAccounts."
+    references = [REF["uac"]]
+    requires = ("users", "domain")
+    collection_commands = ["Get-ADObject <domaine> -Properties msDS-ExpirePasswordsOnSmartCardOnlyAccounts"]
+    regression_risk = "Faible ; vérifier que les applications ne mettent pas en cache le hash de ces comptes."
+    validation_procedure = "msDS-ExpirePasswordsOnSmartCardOnlyAccounts = TRUE sur l'objet domaine."
+
+    def evaluate(self, ctx):
+        sc = [u for u in _enabled_users(ctx) if has_flag(u.uac, UAC.SMARTCARD_REQUIRED)]
+        if not sc:
+            return CheckOutcome("pass", message="Aucun compte à carte à puce obligatoire.")
+        d = ctx.domain
+        if "smartcard_pwd_rotation" not in d.model_fields_set or d.smartcard_pwd_rotation is None:
+            return CheckOutcome("not_evaluated", message="Attribut msDS-ExpirePasswordsOnSmartCardOnlyAccounts non lu.")
+        if d.smartcard_pwd_rotation:
+            return CheckOutcome("pass")
+        return CheckOutcome("fail", [ObjectFinding(name=ctx.domain_name, object_type="domain", distinguished_name=d.distinguished_name,
+                                                   attribute="msDS-ExpirePasswordsOnSmartCardOnlyAccounts", current_value="FALSE / absent",
+                                                   recommended_value="TRUE", details={"smartcard_accounts": len(sc), "domain_mode": d.domain_mode})])
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        attr = "'msDS-ExpirePasswordsOnSmartCardOnlyAccounts'"
+        cap = f"(Get-ADObject -Server $Server -Identity $Identity -Properties {attr}).{attr}"
+        def body(v):
+            return f"""
+$Identity = {dn}
+$ADS.before = {cap}
+Set-ADObject -Server $Server -Identity $Identity -Replace @{{ {attr} = ${v} }}
+$ADS.after = {cap}
+$ADS.compliant = ($ADS.after -eq ${v})
+"""
+        verify = f"""
+$Identity = {dn}
+$ADS.after = {cap}
+$ADS.compliant = ($ADS.after -eq $true)
+"""
+        title = "Activer la rotation des secrets des comptes à carte à puce"
+        return RemediationStep(
+            title=title, risk="low",
+            prerequisites=[f"Niveau fonctionnel du domaine Windows Server 2016 ou supérieur (actuel : {obj.details.get('domain_mode')})."],
+            script=wrap("remediation", self.id, title, obj.distinguished_name or obj.name, body("true")),
+            rollback_script=wrap("rollback", self.id, "Rollback: " + title, obj.distinguished_name or obj.name, body("false")),
+            verification_script=wrap("verification", self.id, "Verify: " + title, obj.distinguished_name or obj.name, verify),
+            explanation=[{"command": "Set-ADObject <domaine> -Replace @{'msDS-ExpirePasswordsOnSmartCardOnlyAccounts' = $true}",
+                          "explanation": "Les DC renouvelleront automatiquement le secret des comptes à carte à puce selon la politique de mot de passe."}],
+            changes=[{"object": obj.distinguished_name, "attribute": "msDS-ExpirePasswordsOnSmartCardOnlyAccounts", "before": "FALSE", "after": "TRUE"}])
+
+
+@register
+class MigrationAuditGroups(Check):
+    id = "ADS-ACC-021"
+    title = "Groupe d'audit de migration sIDHistory (« $$$ ») encore présent"
+    category = "accounts"
+    severity = "low"
+    description = "Un groupe dont le nom se termine par « $$$ » subsiste dans le domaine."
+    technical_details = ("La migration de l'historique de SID (ADMT, DsAddSidHistory) exige un groupe local « <NetBIOS source>$$$ » dans le domaine source, "
+                         "qui doit rester vide. Sa présence indique une migration passée ou en cours, et donc des comptes porteurs de sIDHistory.")
+    risk = "Trace d'une migration non terminée : possibles sIDHistory résiduels et paramétrage d'audit hérité de la migration."
+    business_risk = "Hygiène de l'annuaire."
+    detection = "Groupe dont le sAMAccountName se termine par « $$$ »."
+    recommendation = "Terminer la migration, nettoyer les sIDHistory (ADS-ACC-009) puis supprimer le groupe."
+    references = [{"title": "Configuring the source and target domains for SID history migration (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/previous-versions/windows/it-pro/windows-server-2008-R2-and-2008/cc974410(v=ws.10)"}]
+    requires = ("domain",)
+    collection_commands = ["Get-ADGroup -LDAPFilter '(sAMAccountName=*$$$)'"]
+    regression_risk = "Aucun si plus aucune migration n'est en cours."
+    validation_procedure = "Plus aucun groupe « *$$$ »."
+
+    def evaluate(self, ctx):
+        d = ctx.domain
+        if "migration_groups" not in d.model_fields_set:
+            return CheckOutcome("not_evaluated", message="Groupes de migration non collectés (collecteur antérieur).")
+        objs = [ObjectFinding(name=g.name, object_type="group", distinguished_name=g.dn, attribute="sAMAccountName", current_value=g.name,
+                              recommended_value="groupe supprimé") for g in d.migration_groups]
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        body = f"""
+Get-ADGroup -Identity {dn} -Properties member, whenCreated | Select-Object Name, whenCreated, @{{ n = 'Membres'; e = {{ $_.member.Count }} }}
+# Si la migration est terminée : supprimer le groupe (Utilisateurs et ordinateurs AD), après nettoyage des sIDHistory.
+"""
+        return manual_step(self.id, f"Supprimer le groupe de migration {obj.name}", obj.distinguished_name or obj.name, body, risk="low",
+                           prerequisites=["Confirmer auprès de l'équipe projet que plus aucune migration ADMT n'est en cours."],
+                           explanation=[{"command": "Get-ADGroup -Properties member", "explanation": "Vérifie que le groupe est vide et identifie sa date de création."}])

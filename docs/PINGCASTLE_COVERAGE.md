@@ -2,7 +2,7 @@
 
 Généré par `scripts/gen_docs.py`. Référence : page publique des règles PingCastle (2024-11-13, moteur 3.3.0.1, 186 règles) complétée des règles annoncées dans les notes de version 4.1.2.0. Les intitulés des règles PingCastle ne sont pas reproduits.
 
-**135 règles couvertes complètement, 13 partiellement, 43 non couvertes, sur 191.**
+**147 règles couvertes complètement, 14 partiellement, 30 non couvertes, sur 191.**
 
 Une couverture « partielle » signifie que le contrôle détecte le cœur du problème mais pas toutes ses variantes, ou qu'il est déclaré sans être encore implémenté (indiqué en remarque).
 
@@ -10,7 +10,7 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 
 | Règle PingCastle | Couverture | Contrôle(s) AD Sentinel | Remarque |
 |---|---|---|---|
-| S-PwdLastSet-Cluster | ❌ | — | |
+| S-PwdLastSet-Cluster | ✅ complète | ADS-INF-025 |  |
 | S-PwdLastSet-45 | ◐ partielle | ADS-INF-013 | seuil configurable (90 j par défaut) |
 | S-PwdLastSet-90 | ✅ complète | ADS-INF-013 |  |
 | S-DC-Inactive | ✅ complète | ADS-INF-015 |  |
@@ -76,17 +76,17 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | P-AdminPwdTooOld | ✅ complète | ADS-PRV-010, ADS-ACC-008 |  |
 | P-ProtectedUsers | ✅ complète | ADS-PRV-012 |  |
 | P-LogonDenied | ✅ complète | ADS-GPO-019 |  |
-| P-DisplaySpecifier | ❌ | — | |
+| P-DisplaySpecifier | ✅ complète | ADS-GPO-022 |  |
 | P-DCOwner | ✅ complète | ADS-ACL-008 |  |
 | P-DangerousExtendedRight | ◐ partielle | ADS-ACL-005 | droits étendus dangereux sur les OU ; pas d'analyse exhaustive de chaque droit étendu |
 | P-DsHeuristicsDoListObject | ✅ complète | ADS-LDP-005 |  |
 | P-DNSAdmin | ✅ complète | ADS-PRV-007 |  |
 | P-DNSDelegation | ❌ | — | |
-| P-DelegationLoginScript | ❌ | — | |
-| P-DelegationKeyAdmin | ❌ | — | |
-| P-ExchangePrivEsc | ❌ | — | |
+| P-DelegationLoginScript | ✅ complète | ADS-GPO-023 |  |
+| P-DelegationKeyAdmin | ✅ complète | ADS-ACL-012 |  |
+| P-ExchangePrivEsc | ✅ complète | ADS-ACL-001 | WriteDacl d'un groupe Exchange sur la racine du domaine, contexte Exchange signalé |
 | P-ExchangeAdminSDHolder | ◐ partielle | ADS-ACL-003 | toute ACE dangereuse sur AdminSDHolder, sans identification spécifique d'Exchange |
-| P-DelegationFileDeployed | ❌ | — | |
+| P-DelegationFileDeployed | ✅ complète | ADS-GPO-023 |  |
 | P-DelegationGPOData | ✅ complète | ADS-GPO-002, ADS-GPO-003, ADS-ACL-006 |  |
 | P-DsHeuristicsAdminSDExMask | ✅ complète | ADS-ACL-010 |  |
 | P-LoginDCEveryone | ✅ complète | ADS-GPO-012 |  |
@@ -126,22 +126,22 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | T-AlgsAES | ✅ complète | ADS-INF-019 |  |
 | T-SIDFiltering | ✅ complète | ADS-INF-004 |  |
 | T-SIDHistorySameDomain | ✅ complète | ADS-ACC-009 |  |
-| S-Domain$$$ | ❌ | — | |
+| S-Domain$$$ | ✅ complète | ADS-ACC-021 |  |
 | T-SIDHistoryDangerous | ✅ complète | ADS-ACC-009 | sévérité critique si SID privilégié |
 | T-SIDHistoryUnknownDomain | ◐ partielle | ADS-ACC-009 | signalé, sans distinguer les domaines disparus |
-| T-FileDeployedOutOfDomain | ❌ | — | |
+| T-FileDeployedOutOfDomain | ✅ complète | ADS-GPO-020 |  |
 | T-TGTDelegation | ✅ complète | ADS-INF-018 |  |
 | T-ScriptOutOfDomain | ✅ complète | ADS-GPO-020 | scripts de GPO (scripts.ini, psscripts.ini) et attribut scriptPath |
 | T-Inactive | ✅ complète | ADS-INF-020 |  |
-| T-AzureADSSO | ❌ | — | |
+| T-AzureADSSO | ✅ complète | ADS-INF-026 |  |
 
 ## Anomalies
 
 | Règle PingCastle | Couverture | Contrôle(s) AD Sentinel | Remarque |
 |---|---|---|---|
 | A-AuditPowershell | ✅ complète | ADS-GPO-007 |  |
-| A-AuditDC | ❌ | — | |
-| A-BackupMetadata | ❌ | — | |
+| A-AuditDC | ◐ partielle | ADS-GPO-021 | 12 sous-catégories essentielles ; précédence entre GPO non recalculée |
+| A-BackupMetadata | ✅ complète | ADS-INF-027 |  |
 | A-NotEnoughDC | ✅ complète | ADS-INF-016 |  |
 | A-WeakRSARootCert2 | ✅ complète | ADS-PKI-006 | racines, AIA, NTAuth et autorités d'entreprise |
 | A-CertWeakRsaComponent | ✅ complète | ADS-PKI-006 | racines, AIA, NTAuth et autorités d'entreprise |
@@ -182,8 +182,8 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | A-SMB2SignatureNotRequired | ✅ complète | ADS-AUTH-003 |  |
 | A-LDAPSigningDisabled | ✅ complète | ADS-GPO-015 |  |
 | A-HardenedPaths | ✅ complète | ADS-GPO-017 |  |
-| A-SmartCardPwdRotation | ❌ | — | |
-| A-SmartCardRequired | ❌ | — | |
+| A-SmartCardPwdRotation | ✅ complète | ADS-ACC-020 |  |
+| A-SmartCardRequired | ✅ complète | ADS-ACC-019 |  |
 | A-ProtectedUsers | ✅ complète | ADS-PRV-012 |  |
 | A-LAPS-Joined-Computers | ✅ complète | ADS-ACC-018 |  |
 | A-LAPS-Not-Installed | ✅ complète | ADS-INF-009 |  |

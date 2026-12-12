@@ -153,6 +153,20 @@ COVERAGE: dict[str, tuple[tuple[str, ...], str, str]] = {
     "P-RODCAllowedGroup": (("ADS-PRV-016",), "full", ""),
     "P-RODCDeniedGroup": (("ADS-PRV-017",), "full", ""),
     "P-RODCKrbtgtOrphan": (("ADS-PRV-018",), "full", ""),
+    # lot 5
+    "S-PwdLastSet-Cluster": (("ADS-INF-025",), "full", ""),
+    "T-AzureADSSO": (("ADS-INF-026",), "full", ""),
+    "A-SmartCardRequired": (("ADS-ACC-019",), "full", ""),
+    "A-SmartCardPwdRotation": (("ADS-ACC-020",), "full", ""),
+    "S-Domain$$$": (("ADS-ACC-021",), "full", ""),
+    "P-DelegationKeyAdmin": (("ADS-ACL-012",), "full", ""),
+    "P-ExchangePrivEsc": (("ADS-ACL-001",), "full", "WriteDacl d'un groupe Exchange sur la racine du domaine, contexte Exchange signalé"),
+    "A-BackupMetadata": (("ADS-INF-027",), "full", ""),
+    "A-AuditDC": (("ADS-GPO-021",), "partial", "12 sous-catégories essentielles ; précédence entre GPO non recalculée"),
+    "P-DisplaySpecifier": (("ADS-GPO-022",), "full", ""),
+    "P-DelegationLoginScript": (("ADS-GPO-023",), "full", ""),
+    "P-DelegationFileDeployed": (("ADS-GPO-023",), "full", ""),
+    "T-FileDeployedOutOfDomain": (("ADS-GPO-020",), "full", ""),
 }
 
 RULES = {

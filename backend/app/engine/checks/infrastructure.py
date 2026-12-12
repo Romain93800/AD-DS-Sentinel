@@ -567,6 +567,16 @@ def _is_dc_computer(ctx, c) -> bool:
     return c.dn.lower() in ctx.dc_computer_dns
 
 
+def is_service_computer(c) -> bool:
+    """Computer objects that never log on by design (Seamless SSO account): excluded from inactivity checks."""
+    return c.name.lower() in ("azureadssoacc", "azureadsso")
+
+
+def is_cluster_object(c) -> bool:
+    """Cluster name / virtual computer objects carry an MSClusterVirtualServer SPN (Microsoft: never judge them by lastLogonTimestamp)."""
+    return any(s.lower().startswith("msclustervirtualserver/") for s in c.spns)
+
+
 @register
 class InactiveComputers(Check):
     id = "ADS-INF-012"
@@ -592,7 +602,7 @@ class InactiveComputers(Check):
         limit = ctx.settings["inactive_days"]
         objs = []
         for c in ctx.snapshot.computers:
-            if not c.enabled or _is_dc_computer(ctx, c):
+            if not c.enabled or _is_dc_computer(ctx, c) or is_cluster_object(c) or is_service_computer(c):
                 continue
             last = ctx.days_since(c.last_logon)
             if last is None or last > limit:
@@ -632,7 +642,7 @@ class StaleComputerPasswords(Check):
         limit, active = ctx.settings["computer_password_max_age_days"], ctx.settings["inactive_days"]
         objs = []
         for c in ctx.snapshot.computers:
-            if not c.enabled or _is_dc_computer(ctx, c):
+            if not c.enabled or _is_dc_computer(ctx, c) or is_cluster_object(c) or is_service_computer(c):
                 continue
             last, age = ctx.days_since(c.last_logon), ctx.days_since(c.pwd_last_set)
             if last is not None and last <= active and age is not None and age > limit:
@@ -1154,3 +1164,144 @@ Get-DnsServerResourceRecord -ZoneName {zone} -Name '*' -ErrorAction SilentlyCont
                            risk="medium", modules=("DnsServer",),
                            prerequisites=["Choisir l'option en fonction du mode d'inscription DNS des postes (client ou DHCP)."],
                            explanation=[{"command": "Get-DnsServerResourceRecord -Name wpad / *", "explanation": "Vérifie si les noms sensibles sont déjà protégés."}])
+
+
+@register
+class StaleClusterPasswords(Check):
+    id = "ADS-INF-025"
+    title = "Comptes de cluster dont le mot de passe n'est plus renouvelé"
+    category = "infrastructure"
+    severity = "low"
+    description = ("Objets ordinateurs de cluster (nom de cluster, points d'accès clients) dont le mot de passe n'a pas changé depuis "
+                   "« computer_password_max_age_days » jours.")
+    technical_details = ("Les objets de cluster (SPN MSClusterVirtualServer/...) sont gérés par le service de cluster, qui renouvelle leur mot de passe. "
+                         "Un mot de passe figé révèle un cluster détruit sans nettoyage ou un objet orphelin, dont le secret reste valide. "
+                         "Ces objets sont exclus des contrôles d'inactivité (ADS-INF-012/013) car leur dernière connexion n'est pas significative.")
+    risk = "Objets machine orphelins au secret figé, réutilisables par un attaquant."
+    business_risk = "Hygiène de l'annuaire."
+    detection = "Ordinateur activé avec un SPN MSClusterVirtualServer/... et pwdLastSet antérieur au seuil."
+    recommendation = "Vérifier avec l'équipe système si le cluster existe toujours ; sinon, supprimer l'objet (Remove-Cluster -CleanupAD lors du démantèlement)."
+    references = [{"title": "Troubleshoot issues with accounts used by failover clusters (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/troubleshoot/windows-server/high-availability/troubleshoot-issues-accounts-used-failover-clusters"}]
+    requires = ("computers",)
+    collection_commands = [COMPUTER_CMD + ",servicePrincipalName"]
+    regression_risk = "Élevé en cas de suppression d'un objet encore utilisé par un cluster : vérifier avant toute action."
+    validation_procedure = "Objet supprimé ou mot de passe renouvelé."
+
+    def evaluate(self, ctx):
+        limit = ctx.settings["computer_password_max_age_days"]
+        objs = []
+        for c in ctx.snapshot.computers:
+            if c.enabled and is_cluster_object(c):
+                age = ctx.days_since(c.pwd_last_set)
+                if age is not None and age > limit:
+                    objs.append(computer_obj(c, "pwdLastSet", c.pwd_last_set, f"< {limit} jours", password_age=fmt_days(age)))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        body = f"""
+Get-ADComputer -Identity {dn} -Properties servicePrincipalName, pwdLastSet, description | Select-Object Name, pwdLastSet, servicePrincipalName
+# Si le cluster existe : vérifier l'état de la ressource Nom réseau (Failover Cluster Manager > Réparer l'objet Active Directory).
+# Si le cluster a été détruit : supprimer l'objet après accord de l'équipe système.
+"""
+        return manual_step(self.id, f"Vérifier l'objet de cluster {obj.name}", obj.distinguished_name or obj.name, body, risk="medium",
+                           prerequisites=["Validation de l'équipe en charge des clusters."],
+                           explanation=[{"command": "Get-ADComputer -Properties servicePrincipalName", "explanation": "Identifie le cluster et le nom réseau associés."}])
+
+
+SSO_ACCOUNT_NAMES = {"azureadssoacc", "azureadsso"}
+SSO_MAX_AGE_DAYS = 30
+
+
+@register
+class SeamlessSsoKeyAge(Check):
+    id = "ADS-INF-026"
+    title = "Clé Kerberos du compte d'authentification unique Microsoft Entra non renouvelée"
+    category = "infrastructure"
+    severity = "medium"
+    description = f"Le mot de passe du compte ordinateur AZUREADSSOACC (Seamless SSO) a plus de {SSO_MAX_AGE_DAYS} jours."
+    technical_details = ("Ce compte représente Microsoft Entra ID dans la forêt : quiconque obtient son hash peut forger des tickets Kerberos acceptés "
+                         "par Entra ID pour n'importe quel utilisateur synchronisé. Microsoft recommande de renouveler sa clé au moins tous les 30 jours "
+                         "avec Update-AzureADSSOForest.")
+    risk = "Usurpation de n'importe quel utilisateur synchronisé auprès des services cloud (silver ticket Entra)."
+    business_risk = "Compromission des accès Microsoft 365 / Entra."
+    detection = f"Ordinateur AZUREADSSOACC avec pwdLastSet antérieur à {SSO_MAX_AGE_DAYS} jours."
+    recommendation = "Renouveler la clé avec Update-AzureADSSOForest (une seule fois par forêt) et planifier ce renouvellement."
+    references = [{"title": "Microsoft Entra Seamless SSO - FAQ (roll over the Kerberos decryption key)",
+                   "url": "https://learn.microsoft.com/entra/identity/hybrid/connect/how-to-connect-sso-faq"}]
+    requires = ("computers",)
+    collection_commands = ["Get-ADComputer AZUREADSSOACC -Properties pwdLastSet"]
+    regression_risk = "Faible si la procédure Microsoft est suivie (ne pas l'exécuter plusieurs fois de suite)."
+    validation_procedure = f"pwdLastSet de AZUREADSSOACC inférieur à {SSO_MAX_AGE_DAYS} jours."
+
+    def evaluate(self, ctx):
+        objs = []
+        for c in ctx.snapshot.computers:
+            if c.name.lower() in SSO_ACCOUNT_NAMES or (c.sam or "").rstrip("$").lower() in SSO_ACCOUNT_NAMES:
+                age = ctx.days_since(c.pwd_last_set)
+                if age is None or age > SSO_MAX_AGE_DAYS:
+                    objs.append(computer_obj(c, "pwdLastSet", c.pwd_last_set or "jamais", f"< {SSO_MAX_AGE_DAYS} jours", key_age=fmt_days(age)))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        body = """
+# Sur le serveur Microsoft Entra Connect, avec un compte administrateur du domaine :
+#   Import-Module 'C:\\Program Files\\Microsoft Azure Active Directory Connect\\AzureADSSO.psd1'
+#   New-AzureADSSOAuthenticationContext
+#   $creds = Get-Credential
+#   Update-AzureADSSOForest -OnPremCredentials $creds
+# Ne PAS exécuter Update-AzureADSSOForest plusieurs fois de suite pour la même forêt.
+Get-ADComputer -Identity 'AZUREADSSOACC' -Properties pwdLastSet | Select-Object Name, pwdLastSet
+"""
+        return manual_step(self.id, "Renouveler la clé Kerberos de Seamless SSO", obj.distinguished_name or obj.name, body, risk="low",
+                           prerequisites=["Accès au serveur Microsoft Entra Connect et à un compte administrateur Entra (rôle Hybrid Identity Administrator)."],
+                           explanation=[{"command": "Update-AzureADSSOForest (procédure)", "explanation": "Génère une nouvelle clé côté AD et la transmet à Entra ID."}])
+
+
+@register
+class StaleBackups(Check):
+    id = "ADS-INF-027"
+    title = "Sauvegarde de l'annuaire absente ou trop ancienne"
+    category = "infrastructure"
+    severity = "high"
+    description = "La dernière sauvegarde d'une partition de l'annuaire (domaine, configuration, schéma) date de plus de « backup_max_age_days » jours."
+    technical_details = ("Une sauvegarde état système ou AD met à jour l'attribut dSASignature de chaque partition (lu par repadmin /showbackup). "
+                         "Sans sauvegarde récente, la restauration après un rançongiciel ou une corruption est impossible ou provoquerait une perte de données.")
+    risk = "Impossibilité de restaurer l'annuaire après un incident majeur."
+    business_risk = "Arrêt prolongé de l'activité, reconstruction complète de la forêt."
+    detection = "Date d'origine de dSASignature antérieure au seuil, ou jamais renseignée, sur une partition dont les métadonnées ont été lues."
+    recommendation = "Mettre en place une sauvegarde état système quotidienne d'au moins deux DC par domaine, hors ligne ou immuable, et tester la restauration."
+    references = [{"title": "Determine the backup status of AD DS (repadmin /showbackup) - Microsoft Learn",
+                   "url": "https://learn.microsoft.com/previous-versions/windows/it-pro/windows-server-2008-R2-and-2008/dd941837(v=ws.10)"}]
+    requires = ("domain",)
+    collection_commands = ["Get-ADReplicationAttributeMetadata -Object <partition> -Properties dSASignature"]
+    regression_risk = "Aucun."
+    validation_procedure = "repadmin /showbackup : date récente sur chaque partition."
+
+    def evaluate(self, ctx):
+        d = ctx.domain
+        read = [b for b in d.backups if b.read]
+        if not read:
+            return CheckOutcome("not_evaluated", message="Métadonnées de sauvegarde (dSASignature) non lues.")
+        limit = ctx.settings["backup_max_age_days"]
+        objs = []
+        for b in read:
+            age = ctx.days_since(b.last_backup)
+            if age is None or age > limit:
+                objs.append(ObjectFinding(name=b.partition.split(",")[0][3:] if b.partition.upper().startswith("CN=") else ctx.domain_name,
+                                          object_type="namingContext", distinguished_name=b.partition, attribute="dSASignature (dernière sauvegarde)",
+                                          current_value=b.last_backup or "jamais", recommended_value=f"< {limit} jours", details={"age": fmt_days(age)}))
+        return CheckOutcome("fail" if objs else "pass", objs, evidence={"threshold_days": limit})
+
+    def remediation(self, obj, ctx):
+        body = """
+# État des sauvegardes vu par l'annuaire :
+repadmin /showbackup *
+# Sauvegarde état système d'un DC (Windows Server Backup) vers un volume dédié :
+#   wbadmin start systemstatebackup -backuptarget:<volume> -quiet
+# Conserver des copies hors ligne / immuables et tester une restauration en environnement isolé.
+"""
+        return manual_step(self.id, "Mettre en place une sauvegarde régulière de l'annuaire", obj.distinguished_name or obj.name, body, risk="low",
+                           modules=(), prerequisites=["Solution de sauvegarde prenant en charge l'état système des DC."],
+                           explanation=[{"command": "repadmin /showbackup", "explanation": "Affiche la date de dernière sauvegarde de chaque partition."}])
