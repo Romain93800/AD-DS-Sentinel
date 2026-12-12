@@ -26,7 +26,8 @@ def user(sam, rid, uac=0x200, last=RECENT, pwd=RECENT, ou="CN=Users", **kw) -> d
     d = {"sam": sam, "dn": f"CN={sam},{ou},{DOM}", "sid": f"{SID}-{rid}", "enabled": not (uac & 2), "uac": uac,
          "last_logon": last, "pwd_last_set": pwd, "when_created": OLD, "spns": [], "admin_count": None,
          "supported_enc_types": None, "allowed_to_delegate_to": [], "rbcd_principals": [], "member_of": [],
-         "primary_group_id": 513, "sid_history": [], "sensitive_attributes": []}
+         "primary_group_id": 513, "sid_history": [], "sensitive_attributes": [], "upn": f"{sam}@lab.local", "mail": None,
+         "script_path": None}
     d.update(kw)
     return d
 
@@ -50,8 +51,8 @@ def group(key, name, sid, direct, effective=None) -> dict:
             "direct_members": direct, "effective_members": effective if effective is not None else direct}
 
 
-def ace(sid, rights, name=None, object_type="00000000-0000-0000-0000-000000000000", inherited=False, inheritance="None"):
-    return {"trustee_sid": sid, "trustee": name, "rights": rights, "type": "Allow", "object_type": object_type,
+def ace(sid, rights, name=None, object_type="00000000-0000-0000-0000-000000000000", inherited=False, inheritance="None", typ="Allow"):
+    return {"trustee_sid": sid, "trustee": name, "rights": rights, "type": typ, "object_type": object_type,
             "inherited_object_type": "00000000-0000-0000-0000-000000000000", "is_inherited": inherited,
             "inheritance_type": inheritance}
 
@@ -86,6 +87,18 @@ HARDENED = r"Software\Policies\Microsoft\Windows\NetworkProvider\HardenedPaths"
 DDP_ID = "31b2f340-016d-11d2-945f-00c04fb984f9"
 
 
+TIER_ID = "dddddddd-0000-0000-0000-000000000004"
+
+
+def tier_settings() -> dict:
+    inf = rf"""[Privilege Rights]
+SeDenyInteractiveLogonRight = *{SID}-512,*{SID}-519
+SeDenyRemoteInteractiveLogonRight = *{SID}-512,*{SID}-519
+SeDenyNetworkLogonRight = *{SID}-512
+"""
+    return {"gpo_id": TIER_ID, "gpttmpl": inf_b64(inf)}
+
+
 def ddp_settings(ps_logging: bool = True) -> dict:
     inf = rf"""[Unicode]
 Unicode=yes
@@ -114,7 +127,8 @@ Revision=1
            (HARDENED, r"\\*\SYSVOL", "RequireMutualAuthentication=1, RequireIntegrity=1")]
     if ps_logging:
         pol.append((PSLOG, "EnableScriptBlockLogging", 1))
-    return {"gpo_id": DDP_ID, "gpttmpl": inf_b64(inf), "machine_registry_pol": pol_b64(*pol)}
+    return {"gpo_id": DDP_ID, "gpttmpl": inf_b64(inf), "machine_registry_pol": pol_b64(*pol),
+            "user_scripts": inf_b64("[Logon]\n0CmdLine=\\\\lab.local\\NETLOGON\\logon.bat\n0Parameters=\n")}
 
 
 PKS = f"CN=Public Key Services,CN=Services,CN=Configuration,{DOM}"
@@ -137,7 +151,7 @@ def modules_ok(*names):
 
 
 ALL_MODULES = ("domain", "password_policy", "domain_controllers", "users", "computers", "service_accounts", "privileged_groups",
-               "trusts", "ous", "gpos", "gpo_settings", "gpp", "acls", "adcs", "sites", "replication", "dns")
+               "trusts", "ous", "gpos", "gpo_settings", "gpp", "acls", "adcs", "sites", "replication", "dns", "dns_acls")
 
 
 def hardened_lab() -> dict[str, Any]:
@@ -146,8 +160,11 @@ def hardened_lab() -> dict[str, Any]:
     krbtgt = user("krbtgt", 502, uac=0x202, last=None, pwd=RECENT)
     guest = user("Guest", 501, uac=0x222, last=None, pwd=None)
     bob = user("bob", 1201)
+    rodc_krbtgt = user("krbtgt_12345", 1450, uac=0x202, last=None)
     dc1 = computer("DC01", 1000, uac=0x82000, os="Windows Server 2025 Datacenter", ver="10.0 (26100)",
                    ou="OU=Domain Controllers", primary_group_id=516, laps_windows=False)
+    rodc1 = computer("RODC01", 1002, uac=0x5001000, os="Windows Server 2025 Standard", ver="10.0 (26100)",
+                     ou="OU=Domain Controllers", primary_group_id=521, laps_windows=False)
     dc2 = computer("DC02", 1001, uac=0x82000, os="Windows Server 2025 Datacenter", ver="10.0 (26100)",
                    ou="OU=Domain Controllers", primary_group_id=516, laps_windows=False)
     ws1 = computer("WS001", 1301)
@@ -166,6 +183,10 @@ def hardened_lab() -> dict[str, Any]:
               group("protected_users", "Protected Users", f"{SID}-525", [member(alice_adm)]),
               group("pre_windows_2000", "Pre-Windows 2000 Compatible Access", "S-1-5-32-554", []),
               group("replicator", "Replicator", "S-1-5-32-552", []),
+              group("allowed_rodc_prg", "Allowed RODC Password Replication Group", f"{SID}-571", []),
+              group("denied_rodc_prg", "Denied RODC Password Replication Group", f"{SID}-572",
+                    [{"dn": f"CN=G{rid},CN=Users,{DOM}", "sid": f"{SID}-{rid}", "name": f"G{rid}", "object_class": "group",
+                      "enabled": None, "path": []} for rid in (517, 512, 516, 519, 520, 521, 518)]),
               group("dns_admins", "DnsAdmins", f"{SID}-1102", [])]
     return {
         "schema_version": "1.0",
@@ -176,7 +197,7 @@ def hardened_lab() -> dict[str, Any]:
                    "domain_mode": "Windows2025Domain", "forest_mode": "Windows2025Forest", "pdc_emulator": "dc01.lab.local",
                    "configuration_dn": f"CN=Configuration,{DOM}", "machine_account_quota": 0, "ds_heuristics": None,
                    "recycle_bin_enabled": True, "tombstone_lifetime": 180, "laps_legacy_schema": False,
-                   "laps_windows_schema": True, "sysvol_replication": "DFSR", "dfsr_migration_state": None},
+                   "laps_windows_schema": True, "java_schema": False, "sysvol_replication": "DFSR", "dfsr_migration_state": None},
         "password_policy": {"min_length": 14, "complexity_enabled": True, "reversible_encryption": False, "lockout_threshold": 10,
                             "lockout_duration_minutes": 15, "lockout_observation_minutes": 15, "max_age_days": 365,
                             "min_age_days": 1, "history_count": 24},
@@ -186,9 +207,17 @@ def hardened_lab() -> dict[str, Any]:
                                 "is_global_catalog": True, "is_read_only": False, "fsmo_roles": ["PDCEmulator"], "host": dc_host()},
                                {"name": "DC02", "hostname": "dc02.lab.local", "computer_dn": dc2["dn"], "site": "Paris",
                                 "os": "Windows Server 2025 Datacenter", "os_version": "10.0 (26100)", "ipv4": "10.0.0.11",
-                                "is_global_catalog": True, "is_read_only": False, "fsmo_roles": [], "host": dc_host()}],
-        "users": [admin, alice_adm, krbtgt, guest, bob],
-        "computers": [dc1, dc2, ws1],
+                                "is_global_catalog": True, "is_read_only": False, "fsmo_roles": [], "host": dc_host()},
+                               {"name": "RODC01", "hostname": "rodc01.lab.local", "computer_dn": rodc1["dn"], "site": "Lyon",
+                                "os": "Windows Server 2025 Standard", "os_version": "10.0 (26100)", "ipv4": "10.0.1.10",
+                                "is_global_catalog": True, "is_read_only": True, "fsmo_roles": [], "host": dc_host(),
+                                "rodc": {"reveal_on_demand": [f"CN=Lyon Users,OU=Groups,{DOM}"],
+                                         "never_reveal": ["CN=Administrators,CN=Users," + DOM, "CN=Server Operators,CN=Users," + DOM,
+                                                          "CN=Backup Operators,CN=Users," + DOM, "CN=Account Operators,CN=Users," + DOM,
+                                                          "CN=Denied RODC Password Replication Group,CN=Users," + DOM],
+                                         "revealed_users": [bob["dn"]], "krbtgt_link": rodc_krbtgt["dn"]}}],
+        "users": [admin, alice_adm, krbtgt, guest, bob, rodc_krbtgt],
+        "computers": [dc1, dc2, rodc1, ws1],
         "service_accounts": [{"name": "gmsa-sql", "dn": f"CN=gmsa-sql,CN=Managed Service Accounts,{DOM}", "sid": f"{SID}-1401",
                               "kind": "gmsa", "enabled": True}],
         "privileged_groups": groups,
@@ -203,8 +232,13 @@ def hardened_lab() -> dict[str, Any]:
                   "permissions": [{"trustee": "LAB\\Domain Admins", "trustee_sid": f"{SID}-512", "trustee_type": "Group",
                                    "permission": "GpoEditDeleteModifySecurity"},
                                   {"trustee": "NT AUTHORITY\\Authenticated Users", "trustee_sid": "S-1-5-11",
-                                   "trustee_type": "WellKnownGroup", "permission": "GpoApply"}]}],
-        "gpo_settings": [ddp_settings()],
+                                   "trustee_type": "WellKnownGroup", "permission": "GpoApply"}]},
+                 {"id": TIER_ID, "name": "Tier Restrictions", "status": "AllSettingsEnabled",
+                  "dn": f"CN={{{TIER_ID.upper()}}},CN=Policies,CN=System,{DOM}",
+                  "links": [{"target_dn": f"OU=Workstations,{DOM}", "enabled": True, "enforced": False}],
+                  "permissions": [{"trustee": "LAB\\Domain Admins", "trustee_sid": f"{SID}-512", "trustee_type": "Group",
+                                   "permission": "GpoEditDeleteModifySecurity"}]}],
+        "gpo_settings": [ddp_settings(), tier_settings()],
         "gpp_passwords": [],
         "acls": [{"object_dn": DOM, "object_name": "lab.local", "object_type": "domain", "owner_sid": f"{SID}-512",
                   "aces": [ace(f"{SID}-512", "GenericAll"), ace("S-1-5-9", "ExtendedRight", object_type="1131f6ad-9c07-11d1-f79f-00c04fc2dcd2"),
@@ -214,7 +248,8 @@ def hardened_lab() -> dict[str, Any]:
                  {"object_dn": da["dn"], "object_name": "Domain Admins", "object_type": "group", "owner_sid": f"{SID}-512",
                   "aces": [ace(f"{SID}-512", "GenericAll")]},
                  {"object_dn": f"OU=Domain Controllers,{DOM}", "object_name": "Domain Controllers", "object_type": "ou",
-                  "owner_sid": f"{SID}-512", "aces": [ace(f"{SID}-512", "GenericAll"), ace("S-1-5-11", "ReadProperty")]},
+                  "owner_sid": f"{SID}-512", "aces": [ace(f"{SID}-512", "GenericAll"), ace("S-1-5-11", "ReadProperty"),
+                                                       ace("S-1-1-0", "Delete, DeleteTree", "Everyone", typ="Deny")]},
                  {"object_dn": f"CN={{31B2F340-016D-11D2-945F-00C04FB984F9}},CN=Policies,CN=System,{DOM}", "object_name": "Default Domain Policy",
                   "object_type": "gpo", "owner_sid": f"{SID}-512", "aces": [ace(f"{SID}-512", "GenericAll")]},
                  {"object_dn": admin["dn"], "object_name": "Administrator", "object_type": "user", "owner_sid": f"{SID}-512",
@@ -225,12 +260,20 @@ def hardened_lab() -> dict[str, Any]:
                                                 "signature_algorithm": "sha256RSA", "signature_oid": "1.2.840.113549.1.1.11",
                                                 "key_algorithm": "RSA", "key_size": 4096, "not_after": "2035-01-01T00:00:00+00:00"}]}],
         # User template: real flags (0xA6000000 stored as a signed 32-bit integer), Domain Users may enroll - not vulnerable
+        "cert_stores": [{"kind": "root", "name": "LAB-ROOT", "dn": f"CN=LAB-ROOT,CN=Certification Authorities,{PKS}",
+                         "certificates": [{"subject": "CN=LAB-ROOT", "thumbprint": "EF" * 20, "signature_algorithm": "sha256RSA",
+                                           "signature_oid": "1.2.840.113549.1.1.11", "key_algorithm": "RSA", "key_size": 4096,
+                                           "key_exponent": 65537, "not_after": "2040-01-01T00:00:00+00:00"}]}],
         "cert_templates": [template("User", [EKU_CLIENT, "1.3.6.1.4.1.311.10.3.4", "1.3.6.1.5.5.7.3.4"], [(f"{SID}-513", "LAB\\Domain Users")],
                                     name_flag=-1509949440)],
         "sites": [{"name": "Paris", "subnets": ["10.0.0.0/24"]}],
         "subnets": [{"name": "10.0.0.0/24", "site": "Paris"}],
         "replication_failures": [],
-        "dns_zones": [{"server": "dc01.lab.local", "name": "lab.local", "dynamic_update": "Secure", "is_ds_integrated": True}],
+        "dns_zones": [{"server": "dc01.lab.local", "name": "lab.local", "dynamic_update": "Secure", "is_ds_integrated": True,
+                       "secure_secondaries": "NoTransfer"}],
+        "dns_zone_acls": [{"object_dn": f"DC=lab.local,CN=MicrosoftDNS,DC=DomainDnsZones,{DOM}", "object_name": "lab.local",
+                           "object_type": "dnszone", "owner_sid": f"{SID}-512",
+                           "aces": [ace(f"{SID}-1102", "GenericAll", "LAB\\DnsAdmins"), ace(f"{SID}-515", "CreateChild", "LAB\\Domain Computers")]}],
     }
 
 
@@ -392,6 +435,32 @@ MACHINE\System\CurrentControlSet\Services\LDAP\LDAPClientIntegrity=4,0
     s["cert_authorities"][0]["certificates"].append({"subject": "CN=LAB-CA-OLD", "thumbprint": "CD" * 20, "signature_algorithm": "sha1RSA",
                                                      "signature_oid": "1.2.840.113549.1.1.5", "key_algorithm": "RSA", "key_size": 1024,
                                                      "not_after": "2030-01-01T00:00:00+00:00"})                          # PKI-006
+    # ---- PingCastle gap batch 4
+    s["users"].append(user("fake", 1215, upn="adm-alice@lab.local"))                                             # ACC-016 (high)
+    s["computers"].append(computer("EVIL01", 1309, dns_hostname="dc01.lab.local", creator_sid=f"{SID}-1210"))  # ACC-017 (critical)
+    s["computers"].append(computer("JOINED01", 1310, creator_sid=f"{SID}-1210", owner_sid=f"{SID}-1210"))     # ACC-018
+    s["users"].append(user("svc-backdoor", 1216, allowed_to_delegate_to=["krbtgt/LAB"]))                        # KRB-010
+    users["adm-alice"]["mail"] = "alice@lab.local"                                                               # PRV-019
+    rodc = next(d for d in s["domain_controllers"] if d["name"] == "RODC01")["rodc"]
+    rodc["reveal_on_demand"].append(pg["domain_admins"]["dn"])                                                   # PRV-013
+    rodc["revealed_users"].append(users["adm-alice"]["dn"])                                                      # PRV-014
+    rodc["never_reveal"].remove("CN=Backup Operators,CN=Users," + DOM)                                          # PRV-015
+    pg["allowed_rodc_prg"]["direct_members"] = pg["allowed_rodc_prg"]["effective_members"] = [member(user("branch-user", 1217))]  # PRV-016
+    pg["denied_rodc_prg"]["direct_members"] = [m for m in pg["denied_rodc_prg"]["direct_members"] if not m["sid"].endswith("-517")]  # PRV-017
+    s["users"].append(user("krbtgt_99999", 1451, uac=0x202, last=None))                                          # PRV-018
+    pg["pre_windows_2000"]["direct_members"].append({"dn": f"CN=Domain Users,CN=Users,{DOM}", "sid": f"{SID}-513",
+                                                     "name": "Domain Users", "object_class": "group", "enabled": None, "path": []})  # LDP-009
+    s["domain"]["java_schema"] = True                                                                            # INF-022
+    s["dns_zones"][0]["secure_secondaries"] = "TransferAnyServer"                                               # INF-023
+    s["dns_zone_acls"][0]["aces"].append(ace("S-1-5-11", "CreateChild", "NT AUTHORITY\\Authenticated Users")) # INF-024
+    s["gpo_settings"] = [x for x in s["gpo_settings"] if x["gpo_id"] != TIER_ID]                                 # GPO-019
+    s["gpo_settings"][-1]["machine_scripts"] = inf_b64("[Startup]\n0CmdLine=\\\\files.partner.local\\scripts\\start.cmd\n0Parameters=\n")  # GPO-020
+    s["users"].append(user("scripted", 1218, script_path="\\\\evil-host\\share\\logon.bat"))             # GPO-020
+    s["cert_stores"].append({"kind": "root", "name": "OLD-ROOT", "dn": f"CN=OLD-ROOT,CN=Certification Authorities,{PKS}",
+                             "certificates": [{"subject": "CN=OLD-ROOT", "thumbprint": "AA" * 20, "signature_algorithm": "md5RSA",
+                                               "signature_oid": "1.2.840.113549.1.1.4", "key_algorithm": "RSA", "key_size": 2048,
+                                               "key_exponent": 3, "not_after": "2031-01-01T00:00:00+00:00"}]})             # PKI-006 (high)
+    # ACL-011: the Workstations OU (added above) has no deletion protection
     # GPO-006 (EnableMulticast=1), 008 (NoLMHash), 009 (ClearTextPassword), 010 (LmCompat 1), 011 (SeDebug Auth Users),
     # 012 (logon on DCs for Everyone), 013 (Domain Users in local Administrators), 014 (anonymous), 015 (LDAP client),
     # 016 (blank passwords), 017 (hardened paths), 018 (WSUS http)

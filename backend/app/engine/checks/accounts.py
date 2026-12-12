@@ -1,7 +1,7 @@
 """A. Sécurité des comptes."""
 from __future__ import annotations
 
-from ...powershell.literals import q
+from ...powershell.literals import comment_safe, q
 from ...powershell.templates import wrap
 from ..base import UAC, AnalysisContext, Check, CheckOutcome, ObjectFinding, RemediationStep, has_flag, sid_rid
 from ..registry import register
@@ -727,3 +727,150 @@ Get-ADObject -Identity {dn} -Properties objectSid, lastLogonTimestamp, memberOf,
                            prerequisites=["Vérifier que l'objet conservé est bien celui utilisé (SID référencé dans les ACL et appartenances)."],
                            explanation=[{"command": "Get-ADObject -Properties ...", "explanation": "Compare les deux objets avant décision."},
                                         {"command": "Remove-ADObject (commenté)", "explanation": "Suppression à lancer manuellement après validation."}])
+
+
+@register
+class UpnSamCollision(Check):
+    id = "ADS-ACC-016"
+    title = "UPN en collision avec le nom d'un autre compte"
+    category = "accounts"
+    severity = "medium"
+    description = ("Comptes dont le userPrincipalName est identique à celui d'un autre compte, ou dont la partie avant « @ » "
+                   "correspond au sAMAccountName d'un autre compte.")
+    technical_details = ("Lors d'une authentification par nom (Kerberos, mappage de certificat), un UPN ambigu peut être résolu vers un autre compte "
+                         "que celui attendu. Ces collisions servent à usurper un compte en modifiant l'UPN d'un compte contrôlé (attaques de mappage "
+                         "faible de certificats, confusion de noms).")
+    risk = "Usurpation d'identité d'un autre compte, potentiellement privilégié."
+    business_risk = "Escalade de privilèges et actions imputées à un tiers."
+    detection = "UPN identique entre deux comptes, OU préfixe d'UPN ≠ son propre sAMAccountName ET = sAMAccountName d'un autre compte."
+    recommendation = "Aligner l'UPN sur le compte concerné (ou sur l'adresse de messagerie de son titulaire) et supprimer toute ambiguïté."
+    references = [{"title": "KB5014754: Certificate-based authentication changes on Windows domain controllers (Microsoft)",
+                   "url": "https://support.microsoft.com/topic/kb5014754-certificate-based-authentication-changes-on-windows-domain-controllers-ad2c23b0-15d8-4340-a468-4d4f3b188f16"}]
+    requires = ("users", "computers")
+    collection_commands = [USER_CMD + ",userPrincipalName"]
+    regression_risk = "Moyen : le titulaire devra s'authentifier avec le nouvel UPN."
+    validation_procedure = "Plus aucune collision d'UPN ni de préfixe d'UPN avec un sAMAccountName tiers."
+
+    def evaluate(self, ctx):
+        sams = {u.sam.lower(): u for u in ctx.snapshot.users}
+        sams.update({(c.sam or c.name + "$").lower(): c for c in ctx.snapshot.computers})
+        by_upn: dict[str, list] = {}
+        for u in ctx.snapshot.users:
+            if u.upn:
+                by_upn.setdefault(u.upn.lower(), []).append(u)
+        objs = []
+        for u in ctx.snapshot.users:
+            if not u.upn:
+                continue
+            prefix = u.upn.split("@")[0].lower()
+            twins = [o for o in by_upn[u.upn.lower()] if o is not u]
+            other = sams.get(prefix)
+            if twins:
+                objs.append(user_obj(u, "userPrincipalName", u.upn, "UPN unique", collides_with=[t.sam for t in twins],
+                                     target_privileged=any(ctx.is_tier0(t.dn, t.sid) for t in twins)))
+            elif prefix != u.sam.lower() and other is not None and other is not u:
+                target = getattr(other, "sam", None) or getattr(other, "name", "")
+                privileged = ctx.is_tier0(getattr(other, "dn", None), getattr(other, "sid", None))
+                objs.append(user_obj(u, "userPrincipalName", u.upn, f"préfixe différent de « {target} »",
+                                     collides_with=[target], target_privileged=privileged))
+        sev = "high" if any(o.details.get("target_privileged") for o in objs) else None
+        return CheckOutcome("fail" if objs else "pass", objs, severity_override=sev)
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        body = f"""
+# Comptes en collision : {comment_safe(", ".join(obj.details.get("collides_with") or []))}
+Get-ADUser -Identity {dn} -Properties userPrincipalName, mail | Select-Object SamAccountName, UserPrincipalName, Mail
+# Après accord du titulaire, définir un UPN non ambigu, par exemple :
+# Set-ADUser -Identity <DN> -UserPrincipalName '<nouvel UPN>'
+"""
+        return manual_step(self.id, f"Lever l'ambiguïté de l'UPN de {obj.name}", obj.distinguished_name or obj.name, body, risk="medium",
+                           prerequisites=["Choisir le nouvel UPN avec le titulaire (il sert d'identifiant de connexion)."],
+                           explanation=[{"command": "Get-ADUser -Properties userPrincipalName", "explanation": "Affiche l'UPN actuel avant décision."}])
+
+
+@register
+class DnsHostnameMismatch(Check):
+    id = "ADS-ACC-017"
+    title = "Ordinateurs dont le dNSHostName ne correspond pas au nom"
+    category = "accounts"
+    severity = "medium"
+    description = "Comptes ordinateurs activés dont le premier libellé de dNSHostName diffère du nom du compte."
+    technical_details = ("dNSHostName est repris dans les certificats machine et dans les SPN. Un compte machine contrôlé par un attaquant "
+                         "(créé via MachineAccountQuota) dont dNSHostName imite celui d'un DC peut obtenir un certificat au nom du DC "
+                         "(CVE-2022-26923) ou détourner des tickets.")
+    risk = "Usurpation d'identité d'un serveur, voire d'un contrôleur de domaine."
+    business_risk = "Compromission du domaine dans le pire cas."
+    detection = "Ordinateur activé avec dNSHostName dont le premier libellé ≠ sAMAccountName sans « $ ». Critique si dNSHostName est celui d'un DC."
+    recommendation = "Vérifier l'origine du compte ; corriger dNSHostName ou supprimer le compte s'il est illégitime."
+    references = [{"title": "CVE-2022-26923 - Active Directory Domain Services Elevation of Privilege (Microsoft)",
+                   "url": "https://msrc.microsoft.com/update-guide/vulnerability/CVE-2022-26923"}]
+    requires = ("computers", "domain_controllers")
+    collection_commands = ["Get-ADComputer -Filter * -Properties dNSHostName"]
+    regression_risk = "Faible pour un compte légitime renommé (la valeur correcte est rétablie)."
+    validation_procedure = "dNSHostName commence par le nom du compte."
+
+    def evaluate(self, ctx):
+        dc_hosts = {dc.hostname.lower() for dc in ctx.snapshot.domain_controllers}
+        objs = []
+        for c in ctx.snapshot.computers:
+            if not c.enabled or not c.dns_hostname:
+                continue
+            label = c.dns_hostname.split(".")[0].lower()
+            names = {(c.sam or "").rstrip("$").lower(), c.name.lower()}
+            if label not in names:
+                spoof = c.dns_hostname.lower() in dc_hosts and c.dn.lower() not in ctx.dc_computer_dns
+                objs.append(computer_obj(c, "dNSHostName", c.dns_hostname, f"{(c.sam or c.name).rstrip('$').lower()}.{ctx.domain_name}",
+                                         spoofs_dc=spoof, creator_sid=c.creator_sid))
+        sev = "critical" if any(o.details.get("spoofs_dc") for o in objs) else None
+        return CheckOutcome("fail" if objs else "pass", objs, severity_override=sev)
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        body = f"""
+Get-ADComputer -Identity {dn} -Properties dNSHostName, servicePrincipalName, mS-DS-CreatorSID, whenCreated
+# Si le compte est légitime : Set-ADComputer -Identity <DN> -DNSHostName '<nom>.<domaine>'
+# S'il a été créé par un utilisateur (mS-DS-CreatorSID) pour imiter un serveur : le désactiver et enquêter.
+"""
+        return manual_step(self.id, f"Analyser le dNSHostName de {obj.name}", obj.distinguished_name or obj.name, body,
+                           risk="critical" if obj.details.get("spoofs_dc") else "medium",
+                           prerequisites=["Identifier le créateur du compte (mS-DS-CreatorSID) et la date de création."],
+                           explanation=[{"command": "Get-ADComputer -Properties dNSHostName, mS-DS-CreatorSID",
+                                         "explanation": "Rassemble les éléments d'enquête avant toute correction."}])
+
+
+@register
+class LapsReadableByJoiner(Check):
+    id = "ADS-ACC-018"
+    title = "Mot de passe LAPS lisible par l'utilisateur qui a joint l'ordinateur"
+    category = "accounts"
+    severity = "medium"
+    description = "Ordinateurs gérés par LAPS, joints au domaine par un utilisateur non privilégié qui en est resté propriétaire."
+    technical_details = ("Un utilisateur qui joint un poste grâce au MachineAccountQuota devient propriétaire de l'objet ordinateur "
+                         "(mS-DS-CreatorSID). Le propriétaire peut modifier la DACL et s'accorder la lecture du mot de passe LAPS de l'administrateur local.")
+    risk = "Obtention du mot de passe administrateur local du poste par son ancien « joigneur »."
+    business_risk = "Compromission des postes concernés et mouvements latéraux."
+    detection = "Ordinateur activé, géré par LAPS, mS-DS-CreatorSID renseigné ET propriétaire de l'objet non privilégié."
+    recommendation = "Réattribuer la propriété des objets ordinateurs à Domain Admins (ou au groupe de déploiement) ; ramener le MachineAccountQuota à 0."
+    references = [REF["laps"], REF["maq"]]
+    requires = ("computers",)
+    collection_commands = ["Get-ADComputer -Filter * -Properties mS-DS-CreatorSID, nTSecurityDescriptor (propriétaire)"]
+    regression_risk = "Faible."
+    validation_procedure = "Le propriétaire de l'objet ordinateur est Domain Admins."
+
+    def evaluate(self, ctx):
+        objs = []
+        for c in ctx.snapshot.computers:
+            if (c.enabled and (c.laps_windows or c.laps_legacy) and c.creator_sid and c.owner_sid
+                    and c.owner_sid not in ctx.privileged_sids):
+                objs.append(computer_obj(c, "owner", c.owner_sid, "Domain Admins", owner_sid=c.owner_sid, creator_sid=c.creator_sid))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        from .permissions import SensitiveObjectOwner
+        step = SensitiveObjectOwner().remediation(obj, ctx)
+        step.script = step.script.replace("ADS-ACL-008", self.id)
+        step.rollback_script = (step.rollback_script or "").replace("ADS-ACL-008", self.id)
+        step.verification_script = (step.verification_script or "").replace("ADS-ACL-008", self.id)
+        step.prerequisites = step.prerequisites + ["Après le changement de propriétaire, vérifier qu'aucune ACE explicite n'accorde encore la lecture LAPS à l'ancien propriétaire."]
+        return step

@@ -41,7 +41,13 @@ EXPECTED = {
     "ADS-GPO-007": {"lab.local"},
     # PingCastle gap batch 3 (ADCS)
     "ADS-PKI-001": {"VulnWeb"}, "ADS-PKI-002": {"AnyPurpose"}, "ADS-PKI-003": {"AgentTpl"}, "ADS-PKI-004": {"Editable"},
-    "ADS-PKI-005": {"NoSecExt"}, "ADS-PKI-006": {"LAB-CA"}, "ADS-ACL-010": {"Directory Service"},
+    "ADS-PKI-005": {"NoSecExt"}, "ADS-PKI-006": {"LAB-CA", "OLD-ROOT"}, "ADS-ACL-010": {"Directory Service"},
+    # PingCastle gap batch 4
+    "ADS-ACC-016": {"fake"}, "ADS-ACC-017": {"EVIL01"}, "ADS-ACC-018": {"JOINED01"}, "ADS-KRB-010": {"svc-backdoor"},
+    "ADS-PRV-013": {"RODC01"}, "ADS-PRV-014": {"RODC01"}, "ADS-PRV-015": {"RODC01"}, "ADS-PRV-016": {"branch-user"},
+    "ADS-PRV-017": {"Denied RODC Password Replication Group"}, "ADS-PRV-018": {"krbtgt_99999"}, "ADS-PRV-019": {"adm-alice"},
+    "ADS-ACL-011": {"Workstations"}, "ADS-LDP-009": {"Domain Users"}, "ADS-INF-022": {"lab.local"}, "ADS-INF-023": {"lab.local"},
+    "ADS-INF-024": {"lab.local"}, "ADS-GPO-019": {"lab.local"}, "ADS-GPO-020": {"Workstation Baseline", "scripted"},
 }
 
 
@@ -102,6 +108,9 @@ def test_severity_escalation(vuln):
     assert results["ADS-GPO-005"]["severity"] == "critical"   # min length < 8
     assert results["ADS-ACL-005"]["severity"] == "critical"   # broad principal controls an OU
     assert results["ADS-ACC-012"]["severity"] == "critical"   # hidden membership of Domain Admins via primaryGroupID
+    assert results["ADS-ACC-016"]["severity"] == "high"       # UPN collides with a Tier 0 account
+    assert results["ADS-ACC-017"]["severity"] == "critical"   # dNSHostName of a DC on a user-created computer
+    assert results["ADS-PKI-006"]["severity"] == "high"       # MD5 root + RSA exponent 3
 
 
 def test_missing_data_never_creates_findings():
@@ -114,7 +123,8 @@ def test_missing_data_never_creates_findings():
 
 def test_unreachable_dc_is_not_evaluated():
     data = vulnerable_lab()
-    data["domain_controllers"][0]["host"] = {"reachable": False, "error": "WinRM refusé"}
+    for dc in data["domain_controllers"]:
+        dc["host"] = {"reachable": False, "error": "WinRM refusé"}
     results, _ = _run(data)
     for cid in ("ADS-LDP-001", "ADS-LDP-002", "ADS-AUTH-001", "ADS-AUTH-002", "ADS-AUTH-004", "ADS-INF-008"):
         assert results[cid]["status"] == "not_evaluated", cid
@@ -178,8 +188,39 @@ def test_adcs_remediation_keeps_flags_and_handles_signed_values():
 
 def test_forest_without_pki_is_compliant_not_unknown():
     data = vulnerable_lab()
-    data["cert_authorities"], data["cert_templates"] = [], []
+    data["cert_authorities"], data["cert_templates"], data["cert_stores"] = [], [], []
     results, _ = _run(data)
     for cid in ("ADS-PKI-001", "ADS-PKI-002", "ADS-PKI-006"):
         assert results[cid]["status"] == "pass" and "Aucune autorité" in results[cid]["message"]
     assert results["ADS-PKI-007"]["status"] == "not_implemented"
+
+
+def test_rodc_checks_never_guess():
+    data = vulnerable_lab()
+    rodc = next(d for d in data["domain_controllers"] if d["is_read_only"])
+    rodc["rodc"] = None                                    # attributes could not be read
+    results, _ = _run(data)
+    for cid in ("ADS-PRV-013", "ADS-PRV-014", "ADS-PRV-015"):
+        assert results[cid]["status"] == "not_evaluated", cid
+    assert results["ADS-PRV-018"]["status"] == "not_evaluated"   # no krbtgt link readable: orphans cannot be identified
+
+
+def test_rodc_removed_leaves_orphan_krbtgt_and_single_writable_dc():
+    data = hardened_lab()
+    data["domain_controllers"] = [d for d in data["domain_controllers"] if not d["is_read_only"]]
+    results, _ = _run(data)
+    assert results["ADS-PRV-018"]["status"] == "fail"           # krbtgt_12345 no longer linked to any RODC
+    assert results["ADS-PRV-013"]["status"] == "pass" and "Aucun contrôleur" in results["ADS-PRV-013"]["message"]
+    data = vulnerable_lab()                                      # DC01 + RODC01: only one writable DC
+    results, _ = _run(data)
+    assert results["ADS-INF-016"]["status"] == "fail"
+
+
+def test_fields_from_older_collectors_are_not_evaluated():
+    data = hardened_lab()
+    del data["domain"]["java_schema"]
+    for u in data["users"]:
+        del u["mail"]
+    results, _ = _run(data)
+    assert results["ADS-INF-022"]["status"] == "not_evaluated"
+    assert results["ADS-PRV-019"]["status"] == "not_evaluated"

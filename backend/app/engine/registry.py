@@ -14,7 +14,7 @@ def register(cls: type[Check]) -> type[Check]:
 
 
 def _load() -> None:
-    from .checks import accounts, adcs, gpo, gpo_settings, infrastructure, kerberos, ldap_auth, permissions, privileged  # noqa: F401
+    from .checks import accounts, adcs, gpo, gpo_settings, rodc, infrastructure, kerberos, ldap_auth, permissions, privileged  # noqa: F401
 
 
 def all_checks() -> list[type[Check]]:

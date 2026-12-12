@@ -745,14 +745,14 @@ Test-Connection -ComputerName {q(obj.name, 'hostname')} -Count 2 -ErrorAction Si
 @register
 class SingleDomainController(Check):
     id = "ADS-INF-016"
-    title = "Un seul contrôleur de domaine"
+    title = "Un seul contrôleur de domaine inscriptible"
     category = "infrastructure"
     severity = "medium"
-    description = "Le domaine ne dispose que d'un contrôleur de domaine."
+    description = "Le domaine ne dispose que d'un contrôleur de domaine inscriptible (les RODC ne comptent pas)."
     technical_details = "Sans second DC, aucune redondance : la perte du DC arrête l'authentification, et la restauration dépend entièrement des sauvegardes."
     risk = "Indisponibilité totale de l'annuaire en cas de panne, de rançongiciel ou de corruption."
     business_risk = "Arrêt de l'activité (authentification, GPO, DNS)."
-    detection = "Nombre de contrôleurs de domaine retournés par Get-ADDomainController = 1."
+    detection = "Un seul contrôleur de domaine non RODC retourné par Get-ADDomainController."
     recommendation = "Promouvoir au moins un second DC (idéalement sur un autre hôte physique ou site)."
     references = [{"title": "Install a replica Windows Server domain controller (Microsoft Learn)",
                    "url": "https://learn.microsoft.com/windows-server/identity/ad-ds/deploy/install-a-replica-windows-server-2012-domain-controller-in-an-existing-domain--level-200-"}]
@@ -762,13 +762,13 @@ class SingleDomainController(Check):
     validation_procedure = "Au moins deux DC retournés par Get-ADDomainController -Filter *."
 
     def evaluate(self, ctx):
-        dcs = ctx.snapshot.domain_controllers
+        dcs = [dc for dc in ctx.snapshot.domain_controllers if not dc.is_read_only]
         if len(dcs) == 1:
             dc = dcs[0]
             return CheckOutcome("fail", [ObjectFinding(name=ctx.domain_name, object_type="domain", distinguished_name=ctx.domain.distinguished_name,
                                                        attribute="nombre de contrôleurs de domaine", current_value=1, recommended_value="≥ 2",
                                                        details={"dc": dc.hostname})])
-        return CheckOutcome("pass", evidence={"domain_controllers": len(dcs)})
+        return CheckOutcome("pass", evidence={"writable_domain_controllers": len(dcs)})
 
     def remediation(self, obj, ctx):
         dom = q(ctx.domain_name, "domain")
@@ -996,3 +996,161 @@ class DcRefusePasswordChange(Check):
                                 risk="low", prerequisites=[], current=obj.details.get("raw_value"),
                                 gpo_setting="Contrôleur de domaine : refuser les modifications de mot de passe du compte ordinateur = Désactivé",
                                 why="Positionne RefusePasswordChange = 0 : le DC accepte à nouveau les renouvellements de mot de passe machine.")
+
+
+@register
+class JavaSchema(Check):
+    id = "ADS-INF-022"
+    title = "Extension de schéma Java (RFC 2713) présente"
+    category = "infrastructure"
+    severity = "low"
+    description = "Le schéma contient les attributs de stockage d'objets Java (javaClassName, javaSerializedData...)."
+    technical_details = ("Ces attributs permettent de stocker des objets Java sérialisés dans l'annuaire. Une application Java qui lit l'annuaire "
+                         "via JNDI et désérialise ces objets peut exécuter du code fourni par quiconque peut écrire un tel objet.")
+    risk = "Exécution de code dans les applications Java interrogeant l'annuaire (attaques de type JNDI/désérialisation)."
+    business_risk = "Compromission de serveurs applicatifs."
+    detection = "Attribut javaClassName présent dans le schéma."
+    recommendation = ("Rechercher les objets utilisant ces attributs ; s'ils sont inutiles, restreindre leur création. "
+                      "Les extensions de schéma ne peuvent pas être supprimées, seulement désactivées (defunct) avec précaution.")
+    references = [{"title": "RFC 2713 - Schema for Representing Java Objects in an LDAP Directory",
+                   "url": "https://www.rfc-editor.org/rfc/rfc2713"}]
+    requires = ("domain",)
+    collection_commands = ["Get-ADObject -SearchBase <Schema> -LDAPFilter '(lDAPDisplayName=javaClassName)'"]
+    regression_risk = "Élevé en cas de désactivation de classes de schéma : opération à réserver à des experts."
+    validation_procedure = "Aucun objet utilisant javaClassName / javaSerializedData."
+
+    def evaluate(self, ctx):
+        d = ctx.domain
+        if "java_schema" not in d.model_fields_set:
+            return CheckOutcome("not_evaluated", message="Présence du schéma Java non collectée (collecteur antérieur).")
+        if d.java_schema:
+            return CheckOutcome("fail", [ObjectFinding(name=ctx.domain_name, object_type="schema", distinguished_name=d.distinguished_name,
+                                                       attribute="javaClassName (schéma)", current_value="présent", recommended_value="absent ou inutilisé")])
+        return CheckOutcome("pass")
+
+    def remediation(self, obj, ctx):
+        body = """
+# Objets Java stockés dans l'annuaire (doivent être justifiés) :
+Get-ADObject -LDAPFilter '(|(javaClassName=*)(javaSerializedData=*)(javaCodebase=*))' -Properties javaClassName, whenChanged
+"""
+        return manual_step(self.id, "Inventorier l'usage du schéma Java", ctx.domain_name, body, risk="low",
+                           prerequisites=["Identifier les applications Java interrogeant l'annuaire."],
+                           explanation=[{"command": "Get-ADObject -LDAPFilter '(javaClassName=*)'", "explanation": "Liste les objets Java stockés."}])
+
+
+DNS_CMD = "Get-DnsServerZone -ComputerName <DC> (SecureSecondaries)"
+
+
+@register
+class DnsZoneTransferAny(Check):
+    id = "ADS-INF-023"
+    title = "Transferts de zone DNS autorisés vers n'importe quel serveur"
+    category = "infrastructure"
+    severity = "medium"
+    description = "Une zone DNS autorise les transferts de zone (AXFR) vers tout serveur (SecureSecondaries = TransferAnyServer)."
+    technical_details = "Un transfert de zone livre en une requête l'intégralité des enregistrements : noms et adresses de tous les serveurs et postes."
+    risk = "Cartographie complète du réseau par un attaquant non authentifié."
+    business_risk = "Reconnaissance facilitée."
+    detection = "SecureSecondaries = TransferAnyServer."
+    recommendation = "Interdire les transferts (zones intégrées à AD) ou les limiter aux serveurs de noms de la zone."
+    references = [REF["dns_secure"]]
+    requires = ("dns",)
+    collection_commands = [DNS_CMD]
+    regression_risk = "Faible : les zones intégrées à AD se répliquent par l'annuaire, pas par transfert."
+    validation_procedure = "SecureSecondaries ≠ TransferAnyServer."
+
+    def evaluate(self, ctx):
+        zones = ctx.snapshot.dns_zones
+        if zones and all(z.secure_secondaries is None for z in zones):
+            return CheckOutcome("not_evaluated", message="Paramètre de transfert de zone non collecté.")
+        objs, seen = [], set()
+        for z in zones:
+            key = (z.name.lower(), None if z.is_ds_integrated else z.server.lower())
+            if z.secure_secondaries == "TransferAnyServer" and key not in seen:
+                seen.add(key)
+                objs.append(ObjectFinding(name=z.name, object_type="dnsZone", attribute="SecureSecondaries", current_value=z.secure_secondaries,
+                                          recommended_value="NoTransfer (ou TransferToZoneNameServer)",
+                                          details={"server": z.server, "ds_integrated": z.is_ds_integrated}))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        zone, server = q(obj.name, "zone"), q(str(obj.details["server"]), "hostname")
+        new = "NoTransfer" if obj.details.get("ds_integrated") else "TransferToZoneNameServer"
+        read = "(Get-DnsServerZone -ComputerName $Target -Name $Zone).SecureSecondaries"
+        def script(value):
+            return f"""
+$Zone = {zone}
+$Target = {server}
+$ADS.before = {read}
+Set-DnsServerPrimaryZone -ComputerName $Target -Name $Zone -SecureSecondaries {value}
+$ADS.after = {read}
+$ADS.compliant = ([string]$ADS.after -eq '{value}')
+"""
+        verify = f"""
+$Zone = {zone}
+$Target = {server}
+$ADS.after = {read}
+$ADS.compliant = ([string]$ADS.after -ne 'TransferAnyServer')
+"""
+        title = f"Restreindre les transferts de la zone {obj.name}"
+        return RemediationStep(
+            title=title, risk="low", prerequisites=["Vérifier qu'aucun serveur secondaire externe n'a besoin de transferts de cette zone."],
+            script=wrap("remediation", self.id, title, obj.name, script(new), modules=("DnsServer",), pin_server=False),
+            rollback_script=wrap("rollback", self.id, "Rollback: " + title, obj.name, script("TransferAnyServer"), modules=("DnsServer",), pin_server=False),
+            verification_script=wrap("verification", self.id, "Verify: " + title, obj.name, verify, modules=("DnsServer",), pin_server=False),
+            explanation=[{"command": f"Set-DnsServerPrimaryZone -SecureSecondaries {new}", "explanation": "Interdit les transferts de zone vers des serveurs arbitraires."}],
+            changes=[{"object": obj.name, "attribute": "SecureSecondaries", "before": "TransferAnyServer", "after": new}])
+
+
+@register
+class DnsZoneCreateChild(Check):
+    id = "ADS-INF-024"
+    title = "Tout utilisateur peut créer des enregistrements DNS (zones intégrées à AD)"
+    category = "infrastructure"
+    severity = "medium"
+    description = "La DACL d'une zone DNS intégrée à AD accorde la création d'objets enfants (enregistrements) à Authenticated Users ou à un groupe large."
+    technical_details = ("C'est le réglage par défaut des zones intégrées à AD : il permet aux machines d'enregistrer leur nom (mise à jour dynamique sécurisée). "
+                         "Il permet aussi à n'importe quel compte de créer des noms encore inexistants (ex. « wpad », enregistrement générique « * ») "
+                         "pointant vers sa machine, et donc d'intercepter des connexions et des authentifications (ADIDNS spoofing).")
+    risk = "Usurpation de noms DNS internes (WPAD, noms mal saisis) et capture d'authentifications NTLM."
+    business_risk = "Vol d'identifiants depuis n'importe quel compte du domaine."
+    detection = "ACE Allow CreateChild (ou GenericAll/GenericWrite) pour Authenticated Users, Everyone, Domain Users ou Anonymous sur un objet dnsZone."
+    recommendation = ("Créer des enregistrements statiques pour les noms sensibles (« wpad », « * » selon les besoins, ou bloquer WPAD), "
+                      "et, si les inscriptions dynamiques sont faites par le serveur DHCP, restreindre la création au compte DHCP et aux ordinateurs.")
+    references = [{"title": "DNS dynamic updates and security (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/troubleshoot/windows-server/networking/configure-dns-dynamic-updates-windows-server-2003"}]
+    requires = ("dns_acls",)
+    collection_commands = ["Get-ADObject -SearchBase DC=DomainDnsZones,... -LDAPFilter '(objectClass=dnsZone)' + DACL"]
+    regression_risk = "Élevé si la création est retirée sans alternative : les nouveaux postes ne pourront plus s'enregistrer dans le DNS."
+    validation_procedure = "Enregistrements sensibles créés et/ou droit de création restreint."
+
+    def evaluate(self, ctx):
+        objs = []
+        for acl in ctx.snapshot.dns_zone_acls:
+            for ace in acl.aces:
+                label = ctx.broad_principal_name(ace.trustee_sid)
+                rights = {r.strip() for r in ace.rights.split(",")}
+                # Domain Computers is the recommended restriction (machines register their own records): not flagged
+                if (ace.type == "Allow" and label and label not in ("Pre-Windows 2000 Compatible Access", "Domain Computers")
+                        and rights & {"CreateChild", "GenericAll", "GenericWrite"} and (ace.inheritance_type or "None") not in ("Descendents", "Children")):
+                    objs.append(ObjectFinding(name=acl.object_name or acl.object_dn.split(",")[0][3:], object_type="dnsZone",
+                                              distinguished_name=acl.object_dn, sid=ace.trustee_sid, attribute=f"ACE {label}",
+                                              current_value=ace.rights, recommended_value="création réservée aux ordinateurs / au compte DHCP"))
+                    break
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        zone = q(obj.name, "zone")
+        body = f"""
+# Zone {comment_safe(obj.name)} : vérifier les enregistrements sensibles existants
+Get-DnsServerResourceRecord -ZoneName {zone} -Name 'wpad' -ErrorAction SilentlyContinue
+Get-DnsServerResourceRecord -ZoneName {zone} -Name '*' -ErrorAction SilentlyContinue
+# Option 1 (sans impact) : créer un enregistrement statique « wpad » géré par les administrateurs, ou bloquer WPAD
+#   (liste de blocage des requêtes globales du serveur DNS, activée par défaut pour wpad et isatap).
+# Option 2 (impact sur l'inscription dynamique) : retirer CreateChild à Authenticated Users sur la zone et confier les
+#   inscriptions au serveur DHCP (compte dédié) ; à tester sur une zone pilote.
+"""
+        return manual_step(self.id, f"Limiter la création d'enregistrements dans la zone {obj.name}", obj.distinguished_name or obj.name, body,
+                           risk="medium", modules=("DnsServer",),
+                           prerequisites=["Choisir l'option en fonction du mode d'inscription DNS des postes (client ou DHCP)."],
+                           explanation=[{"command": "Get-DnsServerResourceRecord -Name wpad / *", "explanation": "Vérifie si les noms sensibles sont déjà protégés."}])

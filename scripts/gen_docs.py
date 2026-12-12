@@ -92,8 +92,9 @@ COVERAGE: dict[str, tuple[tuple[str, ...], str, str]] = {
     "A-NotEnoughDC": (("ADS-INF-016",), "full", ""),
     **{r: (("ADS-PKI-006",), "full", "") for r in ("A-MD2IntermediateCert", "A-MD4IntermediateCert", "A-MD5IntermediateCert",
                                                     "A-SHA1IntermediateCert")},
-    **{r: (("ADS-PKI-006",), "partial", "certificats des autorités d'entreprise ; les racines publiées dans CN=Certification Authorities ne sont pas lues")
-       for r in ("A-WeakRSARootCert2", "A-WeakRSARootCert", "A-MD2RootCert", "A-MD4RootCert", "A-MD5RootCert", "A-SHA1RootCert")},
+    **{r: (("ADS-PKI-006",), "full", "racines, AIA, NTAuth et autorités d'entreprise")
+       for r in ("A-WeakRSARootCert2", "A-WeakRSARootCert", "A-MD2RootCert", "A-MD4RootCert", "A-MD5RootCert", "A-SHA1RootCert",
+                 "A-CertWeakDSA", "A-CertWeakRsaComponent")},
     "A-CertTempCustomSubject": (("ADS-PKI-001",), "full", ""),
     "A-CertTempNoSecurity": (("ADS-PKI-005",), "full", ""),
     "A-CertEnrollHttp": (("ADS-PKI-008",), "partial", "contrôle déclaré, non implémenté (sonde du serveur CA)"),
@@ -133,6 +134,25 @@ COVERAGE: dict[str, tuple[tuple[str, ...], str, str]] = {
     "A-LimitBlankPasswordUse": (("ADS-GPO-016",), "full", ""),
     "A-MinPwdLen": (("ADS-GPO-005",), "full", ""),
     "A-Guest": (("ADS-ACC-010",), "full", ""),
+    # lot 4
+    "P-DelegationKrbtgt": (("ADS-KRB-010", "ADS-KRB-006"), "full", ""),
+    "A-UpnSamCollision": (("ADS-ACC-016",), "full", ""),
+    "A-DnsHostnameMismatch": (("ADS-ACC-017",), "full", ""),
+    "A-LAPS-Joined-Computers": (("ADS-ACC-018",), "full", ""),
+    "P-AdminEmailOn": (("ADS-PRV-019",), "full", ""),
+    "P-UnprotectedOU": (("ADS-ACL-011",), "full", ""),
+    "A-PreWin2000Other": (("ADS-LDP-009",), "full", ""),
+    "S-JavaSchema": (("ADS-INF-022",), "full", ""),
+    "A-DnsZoneTransfert": (("ADS-INF-023",), "full", ""),
+    "A-DnsZoneAUCreateChild": (("ADS-INF-024",), "full", ""),
+    "P-LogonDenied": (("ADS-GPO-019",), "full", ""),
+    "T-ScriptOutOfDomain": (("ADS-GPO-020",), "full", "scripts de GPO (scripts.ini, psscripts.ini) et attribut scriptPath"),
+    "P-RODCRevealOnDemand": (("ADS-PRV-013",), "full", ""),
+    "P-RODCAdminRevealed": (("ADS-PRV-014",), "full", ""),
+    "P-RODCNeverReveal": (("ADS-PRV-015",), "full", ""),
+    "P-RODCAllowedGroup": (("ADS-PRV-016",), "full", ""),
+    "P-RODCDeniedGroup": (("ADS-PRV-017",), "full", ""),
+    "P-RODCKrbtgtOrphan": (("ADS-PRV-018",), "full", ""),
 }
 
 RULES = {

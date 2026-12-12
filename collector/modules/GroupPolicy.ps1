@@ -80,10 +80,13 @@ function Get-ADSGpoSettings {
     $d = Get-ADDomain @script:ADParams
     $root = "\\$($d.DNSRoot)\SYSVOL\$($d.DNSRoot)\Policies"
     if (-not (Test-Path -LiteralPath $root)) { throw "SYSVOL inaccessible : $root" }
-    $files = [ordered]@{ gpttmpl = 'Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf'; machine_registry_pol = 'Machine\Registry.pol' }
+    $files = [ordered]@{ gpttmpl = 'Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf'; machine_registry_pol = 'Machine\Registry.pol'
+        machine_scripts = 'Machine\Scripts\scripts.ini'; machine_psscripts = 'Machine\Scripts\psscripts.ini'
+        user_scripts = 'User\Scripts\scripts.ini'; user_psscripts = 'User\Scripts\psscripts.ini' }
     $list = New-Object System.Collections.ArrayList
     foreach ($dir in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction Stop | Where-Object { $_.Name -match '^\{[0-9A-Fa-f-]{36}\}$' })) {
-        $entry = [ordered]@{ gpo_id = $dir.Name.Trim('{}').ToLower(); gpttmpl = $null; machine_registry_pol = $null }
+        $entry = [ordered]@{ gpo_id = $dir.Name.Trim('{}').ToLower() }
+        foreach ($k in $files.Keys) { $entry[$k] = $null }
         foreach ($k in $files.Keys) {
             $p = Join-Path $dir.FullName $files[$k]
             if (-not (Test-Path -LiteralPath $p)) { continue }

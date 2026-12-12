@@ -2,7 +2,7 @@
 
 Généré par `scripts/gen_docs.py`. Référence : page publique des règles PingCastle (2024-11-13, moteur 3.3.0.1, 186 règles) complétée des règles annoncées dans les notes de version 4.1.2.0. Les intitulés des règles PingCastle ne sont pas reproduits.
 
-**109 règles couvertes complètement, 19 partiellement, 63 non couvertes, sur 191.**
+**135 règles couvertes complètement, 13 partiellement, 43 non couvertes, sur 191.**
 
 Une couverture « partielle » signifie que le contrôle détecte le cœur du problème mais pas toutes ses variantes, ou qu'il est déclaré sans être encore implémenté (indiqué en remarque).
 
@@ -30,7 +30,7 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | S-PwdNeverExpires | ✅ complète | ADS-ACC-011, ADS-ACC-002 |  |
 | S-KerberosArmoring | ❌ | — | |
 | S-KerberosArmoringDC | ❌ | — | |
-| S-JavaSchema | ❌ | — | |
+| S-JavaSchema | ✅ complète | ADS-INF-022 |  |
 | S-SIDHistory | ✅ complète | ADS-ACC-009 |  |
 | S-TerminalServicesGPO | ❌ | — | |
 | S-DefenderASR | ❌ | — | |
@@ -75,7 +75,7 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | P-Kerberoasting | ✅ complète | ADS-KRB-002 |  |
 | P-AdminPwdTooOld | ✅ complète | ADS-PRV-010, ADS-ACC-008 |  |
 | P-ProtectedUsers | ✅ complète | ADS-PRV-012 |  |
-| P-LogonDenied | ❌ | — | |
+| P-LogonDenied | ✅ complète | ADS-GPO-019 |  |
 | P-DisplaySpecifier | ❌ | — | |
 | P-DCOwner | ✅ complète | ADS-ACL-008 |  |
 | P-DangerousExtendedRight | ◐ partielle | ADS-ACL-005 | droits étendus dangereux sur les OU ; pas d'analyse exhaustive de chaque droit étendu |
@@ -95,7 +95,7 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | P-AdminLogin | ✅ complète | ADS-PRV-011 |  |
 | P-AdminNum | ✅ complète | ADS-PRV-001 |  |
 | P-OperatorsEmpty | ✅ complète | ADS-PRV-004 |  |
-| P-AdminEmailOn | ❌ | — | |
+| P-AdminEmailOn | ✅ complète | ADS-PRV-019 |  |
 | P-ControlPathIndirectEveryone | ◐ partielle | ADS-ACL-009 | contrôle déclaré, non implémenté (analyse de graphe) |
 | P-ControlPathIndirectMany | ◐ partielle | ADS-ACL-009 | contrôle déclaré, non implémenté (analyse de graphe) |
 | P-DelegationEveryone | ◐ partielle | ADS-ACL-001, ADS-ACL-005 | racine du domaine et OU |
@@ -105,18 +105,18 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | P-DelegationDCsourcedeleg | ✅ complète | ADS-KRB-006 |  |
 | P-UnconstrainedDelegation | ✅ complète | ADS-KRB-003 |  |
 | P-SchemaAdmin | ✅ complète | ADS-PRV-002 |  |
-| P-UnprotectedOU | ❌ | — | |
+| P-UnprotectedOU | ✅ complète | ADS-ACL-011 |  |
 | P-RecycleBin | ✅ complète | ADS-INF-005 |  |
 | P-ServiceDomainAdmin | ✅ complète | ADS-PRV-005 |  |
 | P-TrustedCredManAccessPrivilege | ◐ partielle | ADS-GPO-011 | signalé quand accordé à un groupe large |
 | P-PrivilegeEveryone | ✅ complète | ADS-GPO-011 |  |
-| P-RODCRevealOnDemand | ❌ | — | |
-| P-RODCAdminRevealed | ❌ | — | |
+| P-RODCRevealOnDemand | ✅ complète | ADS-PRV-013 |  |
+| P-RODCAdminRevealed | ✅ complète | ADS-PRV-014 |  |
 | P-RODCSYSVOLWrite | ❌ | — | |
-| P-RODCNeverReveal | ❌ | — | |
-| P-RODCAllowedGroup | ❌ | — | |
-| P-RODCDeniedGroup | ❌ | — | |
-| P-RODCKrbtgtOrphan | ❌ | — | |
+| P-RODCNeverReveal | ✅ complète | ADS-PRV-015 |  |
+| P-RODCAllowedGroup | ✅ complète | ADS-PRV-016 |  |
+| P-RODCDeniedGroup | ✅ complète | ADS-PRV-017 |  |
+| P-RODCKrbtgtOrphan | ✅ complète | ADS-PRV-018 |  |
 
 ## Approbations (Trusts)
 
@@ -131,7 +131,7 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | T-SIDHistoryUnknownDomain | ◐ partielle | ADS-ACC-009 | signalé, sans distinguer les domaines disparus |
 | T-FileDeployedOutOfDomain | ❌ | — | |
 | T-TGTDelegation | ✅ complète | ADS-INF-018 |  |
-| T-ScriptOutOfDomain | ❌ | — | |
+| T-ScriptOutOfDomain | ✅ complète | ADS-GPO-020 | scripts de GPO (scripts.ini, psscripts.ini) et attribut scriptPath |
 | T-Inactive | ✅ complète | ADS-INF-020 |  |
 | T-AzureADSSO | ❌ | — | |
 
@@ -143,20 +143,20 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | A-AuditDC | ❌ | — | |
 | A-BackupMetadata | ❌ | — | |
 | A-NotEnoughDC | ✅ complète | ADS-INF-016 |  |
-| A-WeakRSARootCert2 | ◐ partielle | ADS-PKI-006 | certificats des autorités d'entreprise ; les racines publiées dans CN=Certification Authorities ne sont pas lues |
-| A-CertWeakRsaComponent | ❌ | — | |
-| A-WeakRSARootCert | ◐ partielle | ADS-PKI-006 | certificats des autorités d'entreprise ; les racines publiées dans CN=Certification Authorities ne sont pas lues |
-| A-CertWeakDSA | ❌ | — | |
+| A-WeakRSARootCert2 | ✅ complète | ADS-PKI-006 | racines, AIA, NTAuth et autorités d'entreprise |
+| A-CertWeakRsaComponent | ✅ complète | ADS-PKI-006 | racines, AIA, NTAuth et autorités d'entreprise |
+| A-WeakRSARootCert | ✅ complète | ADS-PKI-006 | racines, AIA, NTAuth et autorités d'entreprise |
+| A-CertWeakDSA | ✅ complète | ADS-PKI-006 | racines, AIA, NTAuth et autorités d'entreprise |
 | A-MD2IntermediateCert | ✅ complète | ADS-PKI-006 |  |
 | A-MD4IntermediateCert | ✅ complète | ADS-PKI-006 |  |
 | A-MD5IntermediateCert | ✅ complète | ADS-PKI-006 |  |
 | A-SHA0IntermediateCert | ❌ | — | |
 | A-SHA1IntermediateCert | ✅ complète | ADS-PKI-006 |  |
-| A-MD2RootCert | ◐ partielle | ADS-PKI-006 | certificats des autorités d'entreprise ; les racines publiées dans CN=Certification Authorities ne sont pas lues |
-| A-MD4RootCert | ◐ partielle | ADS-PKI-006 | certificats des autorités d'entreprise ; les racines publiées dans CN=Certification Authorities ne sont pas lues |
-| A-MD5RootCert | ◐ partielle | ADS-PKI-006 | certificats des autorités d'entreprise ; les racines publiées dans CN=Certification Authorities ne sont pas lues |
+| A-MD2RootCert | ✅ complète | ADS-PKI-006 | racines, AIA, NTAuth et autorités d'entreprise |
+| A-MD4RootCert | ✅ complète | ADS-PKI-006 | racines, AIA, NTAuth et autorités d'entreprise |
+| A-MD5RootCert | ✅ complète | ADS-PKI-006 | racines, AIA, NTAuth et autorités d'entreprise |
 | A-SHA0RootCert | ❌ | — | |
-| A-SHA1RootCert | ◐ partielle | ADS-PKI-006 | certificats des autorités d'entreprise ; les racines publiées dans CN=Certification Authorities ne sont pas lues |
+| A-SHA1RootCert | ✅ complète | ADS-PKI-006 | racines, AIA, NTAuth et autorités d'entreprise |
 | A-CertROCA | ❌ | — | |
 | A-CertTempCustomSubject | ✅ complète | ADS-PKI-001 |  |
 | A-CertTempNoSecurity | ✅ complète | ADS-PKI-005 |  |
@@ -171,7 +171,7 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | A-Krbtgt | ✅ complète | ADS-KRB-007 |  |
 | A-MembershipEveryone | ◐ partielle | ADS-GPO-013 | groupes restreints (GptTmpl) ; les préférences Groups.xml ne sont pas analysées |
 | A-LMHashAuthorized | ✅ complète | ADS-GPO-008, ADS-AUTH-006 |  |
-| A-DnsZoneAUCreateChild | ❌ | — | |
+| A-DnsZoneAUCreateChild | ✅ complète | ADS-INF-024 |  |
 | A-DnsZoneUpdate1 | ✅ complète | ADS-INF-010 |  |
 | A-DnsZoneUpdate2 | ✅ complète | ADS-INF-010 |  |
 | A-NoGPOLLMNR | ✅ complète | ADS-GPO-006 |  |
@@ -185,7 +185,7 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | A-SmartCardPwdRotation | ❌ | — | |
 | A-SmartCardRequired | ❌ | — | |
 | A-ProtectedUsers | ✅ complète | ADS-PRV-012 |  |
-| A-LAPS-Joined-Computers | ❌ | — | |
+| A-LAPS-Joined-Computers | ✅ complète | ADS-ACC-018 |  |
 | A-LAPS-Not-Installed | ✅ complète | ADS-INF-009 |  |
 | A-DCRefuseComputerPwdChange | ✅ complète | ADS-INF-021 |  |
 | A-DC-Spooler | ✅ complète | ADS-AUTH-004 |  |
@@ -198,12 +198,12 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 | A-DsHeuristicsAnonymous | ✅ complète | ADS-LDP-003 |  |
 | A-AnonymousAuthorizedGPO | ✅ complète | ADS-GPO-014 |  |
 | A-PreWin2000Anonymous | ✅ complète | ADS-LDP-007 |  |
-| A-DnsZoneTransfert | ❌ | — | |
+| A-DnsZoneTransfert | ✅ complète | ADS-INF-023 |  |
 | A-NoNetSessionHardening | ❌ | — | |
 | A-DsHeuristicsLDAPSecurity | ❌ | — | |
 | A-DsHeuristicsDoNotVerifyUniqueness | ✅ complète | ADS-LDP-006 |  |
 | A-PreWin2000AuthenticatedUsers | ✅ complète | ADS-LDP-008 |  |
-| A-PreWin2000Other | ❌ | — | |
+| A-PreWin2000Other | ✅ complète | ADS-LDP-009 |  |
 | A-RootDseAnonBinding | ❌ | — | |
 | A-NullSession | ◐ partielle | ADS-AUTH-007 | configuration des DC lue dans le registre, sans test réseau anonyme |
 | A-AdminSDHolder | ✅ complète | ADS-ACC-014 |  |
@@ -216,8 +216,8 @@ Une couverture « partielle » signifie que le contrôle détecte le cœur du pr
 
 | Règle PingCastle | Couverture | Contrôle(s) AD Sentinel | Remarque |
 |---|---|---|---|
-| P-DelegationKrbtgt | ❌ | — | |
-| A-DnsHostnameMismatch | ❌ | — | |
-| A-UpnSamCollision | ❌ | — | |
+| P-DelegationKrbtgt | ✅ complète | ADS-KRB-010, ADS-KRB-006 |  |
+| A-DnsHostnameMismatch | ✅ complète | ADS-ACC-017 |  |
+| A-UpnSamCollision | ✅ complète | ADS-ACC-016 |  |
 | (détection de faux changements de mot de passe, 2 règles) | ❌ | — | règle récente, identifiant non publié sur la page des règles |
 | (collision Unicode de SPN « KerberLoss ») | ❌ | — | règle récente, identifiant non publié sur la page des règles |

@@ -24,6 +24,9 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-ACC-013 | Comptes ordinateurs avec chiffrement réversible du mot de passe | medium | computers | ✅ |
 | ADS-ACC-014 | Anciens comptes privilégiés encore marqués adminCount=1 | low | users, privileged_groups | ✅ |
 | ADS-ACC-015 | Objets dupliqués par conflit de réplication (CNF) | low | users, computers | ✅ |
+| ADS-ACC-016 | UPN en collision avec le nom d'un autre compte | medium | users, computers | ✅ |
+| ADS-ACC-017 | Ordinateurs dont le dNSHostName ne correspond pas au nom | medium | computers, domain_controllers | ✅ |
+| ADS-ACC-018 | Mot de passe LAPS lisible par l'utilisateur qui a joint l'ordinateur | medium | computers | ✅ |
 
 ## Kerberos
 
@@ -38,6 +41,7 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-KRB-007 | Mot de passe krbtgt ancien | medium | users | ✅ |
 | ADS-KRB-008 | Chiffrement Kerberos DES autorisé | high | users, computers | ✅ |
 | ADS-KRB-009 | Comptes de service limités à RC4 | medium | users | ✅ |
+| ADS-KRB-010 | Délégation contrainte vers le service krbtgt | critical | users, computers, service_accounts | ✅ |
 
 ## LDAP et authentification
 
@@ -59,6 +63,7 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-LDP-006 | Contrôle d'unicité des UPN/SPN désactivé (dSHeuristics) | medium | domain | ✅ |
 | ADS-LDP-007 | Accès anonyme via le groupe « pré-Windows 2000 » | high | privileged_groups | ✅ |
 | ADS-LDP-008 | « Utilisateurs authentifiés » membre du groupe « pré-Windows 2000 » | low | privileged_groups | ✅ |
+| ADS-LDP-009 | Membres non standard dans le groupe « pré-Windows 2000 » | low | privileged_groups | ✅ |
 
 ## Stratégies de groupe
 
@@ -82,6 +87,8 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-GPO-016 | GPO autorisant l'usage réseau des comptes locaux sans mot de passe | medium | gpos, gpo_settings | ✅ |
 | ADS-GPO-017 | Chemins UNC durcis (SYSVOL / NETLOGON) affaiblis par GPO | medium | gpos, gpo_settings | ✅ |
 | ADS-GPO-018 | WSUS configuré en HTTP | medium | gpos, gpo_settings | ✅ |
+| ADS-GPO-019 | Aucune GPO n'interdit aux administrateurs du domaine l'ouverture de session sur les postes et serveurs | medium | gpos, gpo_settings | ✅ |
+| ADS-GPO-020 | Scripts de démarrage ou d'ouverture de session hébergés hors du domaine | medium | gpos, gpo_settings, computers | ✅ |
 
 ## Permissions Active Directory
 
@@ -97,6 +104,7 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-ACL-008 | Objets sensibles appartenant à un principal non privilégié | high | acls, privileged_groups | ✅ |
 | ADS-ACL-009 | Chemins d'escalade de privilèges indirects (multi-sauts) | high | — | ⛔ Non implémenté |
 | ADS-ACL-010 | Groupes d'opérateurs exclus de la protection AdminSDHolder (dSHeuristics) | medium | domain | ✅ |
+| ADS-ACL-011 | Unités d'organisation non protégées contre la suppression accidentelle | low | acls, ous | ✅ |
 
 ## Infrastructure
 
@@ -117,12 +125,15 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-INF-013 | Ordinateurs actifs ne renouvelant plus leur mot de passe machine | low | computers | ✅ |
 | ADS-INF-014 | Contrôleurs de domaine ne renouvelant plus leur mot de passe machine | medium | computers | ✅ |
 | ADS-INF-015 | Objets de contrôleurs de domaine inactifs | medium | computers | ✅ |
-| ADS-INF-016 | Un seul contrôleur de domaine | medium | domain_controllers | ✅ |
+| ADS-INF-016 | Un seul contrôleur de domaine inscriptible | medium | domain_controllers | ✅ |
 | ADS-INF-017 | Approbations de niveau inférieur (Windows NT) | medium | trusts | ✅ |
 | ADS-INF-018 | Approbation autorisant la délégation de TGT | high | trusts | ✅ |
 | ADS-INF-019 | Approbations n'utilisant pas AES | medium | trusts | ✅ |
 | ADS-INF-020 | Approbations probablement inactives | low | trusts | ✅ |
 | ADS-INF-021 | Contrôleurs de domaine refusant les changements de mot de passe machine | medium | domain_controllers | ✅ |
+| ADS-INF-022 | Extension de schéma Java (RFC 2713) présente | low | domain | ✅ |
+| ADS-INF-023 | Transferts de zone DNS autorisés vers n'importe quel serveur | medium | dns | ✅ |
+| ADS-INF-024 | Tout utilisateur peut créer des enregistrements DNS (zones intégrées à AD) | medium | dns_acls | ✅ |
 
 ## Comptes et groupes privilégiés
 
@@ -140,6 +151,13 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-PRV-010 | Comptes privilégiés avec mot de passe ancien | medium | privileged_groups, users | ✅ |
 | ADS-PRV-011 | Compte Administrator intégré utilisé récemment | medium | users | ✅ |
 | ADS-PRV-012 | Comptes privilégiés hors du groupe Protected Users | medium | users, privileged_groups | ✅ |
+| ADS-PRV-013 | Comptes privilégiés autorisés à être mis en cache sur un RODC | high | domain_controllers, privileged_groups | ✅ |
+| ADS-PRV-014 | Secrets de comptes privilégiés mis en cache sur un RODC | critical | domain_controllers, privileged_groups | ✅ |
+| ADS-PRV-015 | Protection « jamais réplicables » incomplète sur un RODC | high | domain_controllers, privileged_groups | ✅ |
+| ADS-PRV-016 | Groupe « Allowed RODC Password Replication Group » non vide | low | domain_controllers, privileged_groups | ✅ |
+| ADS-PRV-017 | Groupe « Denied RODC Password Replication Group » incomplet | medium | domain_controllers, privileged_groups | ✅ |
+| ADS-PRV-018 | Comptes krbtgt de RODC orphelins | low | users, domain_controllers | ✅ |
+| ADS-PRV-019 | Comptes privilégiés disposant d'une adresse de messagerie | low | users, privileged_groups | ✅ |
 
 ## Services de certificats (ADCS)
 
@@ -154,4 +172,4 @@ Statut : ✅ implémenté et couvert par les tests (labo vulnérable + labo durc
 | ADS-PKI-007 | Autorité acceptant des noms alternatifs arbitraires (EDITF_ATTRIBUTESUBJECTALTNAME2, ESC6) | critical | adcs | ⛔ Non implémenté |
 | ADS-PKI-008 | Inscription web ADCS en HTTP / NTLM relayable (ESC8) | high | adcs | ⛔ Non implémenté |
 
-**Total : 109 contrôles, 106 implémentés.**
+**Total : 127 contrôles, 124 implémentés.**

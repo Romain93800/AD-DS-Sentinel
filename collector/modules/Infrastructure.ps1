@@ -74,6 +74,17 @@ function Get-ADSDomainControllers {
     $list = @(Get-ADDomainController @script:ADParams -Filter * | ForEach-Object {
         $dc = $_
         $hostInfo = $null
+        $rodc = $null
+        if ($dc.IsReadOnly) {
+            try {
+                $c = Get-ADComputer @script:ADParams -Identity $dc.ComputerObjectDN -Properties 'msDS-RevealOnDemandGroup', 'msDS-NeverRevealGroup', 'msDS-RevealedUsers', 'msDS-KrbTgtLink', 'managedBy'
+                # msDS-RevealedUsers is DN-Binary ("B:<n>:<hex>:<DN>"), one value per revealed attribute: keep unique DNs
+                $revealed = @(ConvertTo-ADSStringArray (Get-ADSProp $c 'msDS-RevealedUsers') | ForEach-Object { ($_ -split ':', 4)[-1] } | Select-Object -Unique)
+                $rodc = [ordered]@{ reveal_on_demand = ConvertTo-ADSStringArray (Get-ADSProp $c 'msDS-RevealOnDemandGroup')
+                    never_reveal = ConvertTo-ADSStringArray (Get-ADSProp $c 'msDS-NeverRevealGroup'); revealed_users = $revealed
+                    krbtgt_link = Get-ADSProp $c 'msDS-KrbTgtLink'; managed_by = Get-ADSProp $c 'managedBy' }
+            } catch { Write-ADSWarning "RODC $($dc.HostName) : $($_.Exception.Message)" }
+        }
         if (-not $SkipHostChecks) {
             try {
                 $h = Invoke-Command -ComputerName $dc.HostName -ScriptBlock $script:DcHostBlock -SessionOption $opt -ErrorAction Stop
@@ -98,6 +109,7 @@ function Get-ADSDomainControllers {
             is_read_only      = [bool]$dc.IsReadOnly
             fsmo_roles        = ConvertTo-ADSStringArray $dc.OperationMasterRoles
             host              = $hostInfo
+            rodc              = $rodc
         }
     })
     return [ordered]@{ domain_controllers = $list; __count = $list.Count }
@@ -153,10 +165,34 @@ function Get-ADSDns {
     foreach ($dc in @(Get-ADDomainController @script:ADParams -Filter *)) {
         try {
             Get-DnsServerZone -ComputerName $dc.HostName -ErrorAction Stop | Where-Object { -not $_.IsAutoCreated } | ForEach-Object {
+                $sec = Get-ADSProp $_ 'SecureSecondaries'
                 [void]$zones.Add([ordered]@{ server = $dc.HostName; name = $_.ZoneName; dynamic_update = [string]$_.DynamicUpdate
-                        is_ds_integrated = [bool]$_.IsDsIntegrated; zone_type = [string]$_.ZoneType; is_reverse = [bool]$_.IsReverseLookupZone })
+                        is_ds_integrated = [bool]$_.IsDsIntegrated; zone_type = [string]$_.ZoneType; is_reverse = [bool]$_.IsReverseLookupZone
+                        secure_secondaries = if ($null -ne $sec) { [string]$sec } else { $null } })
             }
         } catch { Write-ADSWarning "DNS $($dc.HostName): $($_.Exception.Message)" }
     }
     return [ordered]@{ dns_zones = $zones.ToArray(); __count = $zones.Count }
+}
+
+function Get-ADSDnsZoneAcls {
+    <# DACL of AD-integrated DNS zones (DomainDnsZones, ForestDnsZones, legacy CN=MicrosoftDNS,CN=System). Read-only. #>
+    $d = Get-ADDomain @script:ADParams
+    $f = Get-ADForest @script:ADParams
+    $server = if ($script:ADParams.ContainsKey('Server')) { $script:ADParams.Server } else { $d.PDCEmulator }
+    $rootDn = (($f.RootDomain -split '\.') | ForEach-Object { "DC=$_" }) -join ','
+    $bases = @("DC=DomainDnsZones,$($d.DistinguishedName)", "DC=ForestDnsZones,$rootDn", "CN=MicrosoftDNS,CN=System,$($d.DistinguishedName)")
+    $acls = New-Object System.Collections.ArrayList
+    foreach ($base in $bases) {
+        try {
+            $zones = @(Get-ADObject -Server $server -SearchBase $base -LDAPFilter '(objectClass=dnsZone)' -ErrorAction Stop |
+                Where-Object { $_.Name -notin @('RootDNSServers', '..TrustAnchors') })
+        } catch [Microsoft.ActiveDirectory.Management.ADIdentityNotFoundException] { continue }
+        catch { Write-ADSWarning "Zones DNS sous $base : $($_.Exception.Message)"; continue }
+        foreach ($z in $zones) {
+            try { [void]$acls.Add((Get-ADSObjectAcl -Dn $z.DistinguishedName -Type 'dnszone' -Name $z.Name -Server $server)) }
+            catch { Write-ADSWarning "ACL de la zone $($z.Name) : $($_.Exception.Message)" }
+        }
+    }
+    return [ordered]@{ dns_zone_acls = $acls.ToArray(); __count = $acls.Count }
 }

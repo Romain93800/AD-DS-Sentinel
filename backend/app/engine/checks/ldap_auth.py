@@ -861,3 +861,31 @@ class AdminSdExMask(_DsHeuristicsCheck):
             # current_value must stay the raw dSHeuristics string: the remediation re-validates and compares it
             o.attribute = f"dSHeuristics (caractère 16 – exclus : {', '.join(o.details['excluded_groups']) or '?'})"
         return out
+
+
+@register
+class PreWin2000Other(_PreWin2000Check):
+    id = "ADS-LDP-009"
+    title = "Membres non standard dans le groupe « pré-Windows 2000 »"
+    severity = "low"
+    description = "Le groupe « Accès compatible pré-Windows 2000 » contient d'autres membres que ses membres par défaut."
+    technical_details = PREWIN_TECH + (" Son contenu par défaut est Authenticated Users (ou Anonymous Logon / Everyone en mode compatibilité, traités par "
+                                       "ADS-LDP-007/008). Tout autre membre (Domain Users, comptes, ordinateurs) élargit sans nécessité ces lectures.")
+    risk = "Lectures étendues accordées à des principaux non prévus, souvent lors de migrations anciennes."
+    business_risk = "Exposition d'informations de l'annuaire."
+    detection = "Membre direct du groupe autre que S-1-5-11, S-1-5-7 et S-1-1-0."
+    recommendation = "Retirer les membres non nécessaires."
+    prerequisites = ["Vérifier pourquoi ce membre a été ajouté (application ancienne, migration NT4)."]
+    regression_risk = "Faible."
+    validation_procedure = "Le groupe ne contient plus que ses membres par défaut."
+
+    def evaluate(self, ctx):
+        g = ctx.groups_by_key.get("pre_windows_2000")
+        if g is None:
+            return CheckOutcome("not_evaluated", message="Groupe « Accès compatible pré-Windows 2000 » non collecté.")
+        default = {"S-1-5-11", "S-1-5-7", "S-1-1-0"}
+        objs = [ObjectFinding(name=m.name or m.dn.split(",")[0][3:], object_type=m.object_class or "unknown", distinguished_name=m.dn,
+                              sid=m.sid, attribute=f"membre de {g.name}", current_value="membre direct", recommended_value="non membre",
+                              details={"group_dn": g.dn, "group_name": g.name})
+                for m in g.direct_members if m.sid not in default]
+        return CheckOutcome("fail" if objs else "pass", objs)

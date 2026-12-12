@@ -502,3 +502,155 @@ class GpoWsusHttp(_GpoSettingsCheck):
                 if e.value.lower() in ("wuserver", "wustatusserver") and isinstance(e.data, str) and e.data.lower().startswith("http://"):
                     objs.append(gpo_obj(g, e.value, e.data, "https://...", setting=f"{self.KEY}\\{e.value}"))
         return self.outcome(ctx, objs)
+
+
+# --------------------------------------------------------------------------- tiering / scripts
+DENY_RIGHTS = ("SeDenyInteractiveLogonRight", "SeDenyRemoteInteractiveLogonRight", "SeDenyNetworkLogonRight", "SeDenyBatchLogonRight",
+               "SeDenyServiceLogonRight")
+ADMIN_NAMES = {"domain admins", "admins du domaine", "enterprise admins", "administrateurs de l'entreprise"}
+
+
+@register
+class GpoAdminLogonNotRestricted(_GpoSettingsCheck):
+    id = "ADS-GPO-019"
+    title = "Aucune GPO n'interdit aux administrateurs du domaine l'ouverture de session sur les postes et serveurs"
+    severity = "medium"
+    gpmc_path = ("Configuration ordinateur > Paramètres Windows > Paramètres de sécurité > Stratégies locales > Attribution des droits utilisateur > "
+                 "Interdire l'ouverture de session locale / par les services Bureau à distance / l'accès réseau")
+    description = ("Aucune GPO appliquée ne refuse l'ouverture de session de Domain Admins ou Enterprise Admins sur des machines "
+                   "(modèle d'administration en niveaux).")
+    technical_details = ("Un administrateur du domaine qui ouvre une session sur un poste ou un serveur y laisse des identifiants réutilisables "
+                         "(mémoire LSASS, tickets). Les droits « Interdire l'ouverture de session » appliqués aux OU des postes et serveurs "
+                         "empêchent cette exposition (tiering).")
+    risk = "Vol des identifiants d'administrateurs du domaine sur une machine compromise moins protégée."
+    business_risk = "Compromission du domaine à partir d'un simple poste."
+    detection = "Aucune GPO active ne place Domain Admins ou Enterprise Admins dans un droit SeDeny*LogonRight."
+    recommendation = ("Créer une GPO liée aux OU des postes et des serveurs (pas à l'OU Domain Controllers) refusant l'ouverture de session "
+                      "locale, RDP, réseau, batch et service à Domain Admins et Enterprise Admins ; conserver un compte de secours documenté.")
+    references = [GPO_REF, {"title": "Securing privileged access - enterprise access model (Microsoft Learn)",
+                            "url": "https://learn.microsoft.com/security/privileged-access-workstations/privileged-access-access-model"}]
+    regression_risk = "Moyen : les administrateurs du domaine ne pourront plus se connecter aux machines visées (utiliser des comptes de niveau adapté)."
+    validation_procedure = "gpresult sur un poste : Domain Admins figure dans les droits de refus d'ouverture de session."
+
+    def evaluate(self, ctx):
+        admin_sids = {f"{ctx.domain_sid}-512"}
+        ea = ctx.groups_by_key.get("enterprise_admins")
+        if ea:
+            admin_sids.add(ea.sid)
+        restricting = []
+        for g in self.active(ctx):
+            for right, value in g.inf_values("Privilege Rights"):
+                if right in DENY_RIGHTS and any(p in admin_sids or p.split("\\")[-1].lower() in ADMIN_NAMES for p in split_principals(value)):
+                    restricting.append(g.name)
+                    break
+        if restricting:
+            return self.outcome(ctx, [], restricting_gpos=restricting)
+        obj = ObjectFinding(name=ctx.domain_name, object_type="domain", distinguished_name=ctx.domain.distinguished_name,
+                            attribute="SeDeny*LogonRight (Domain Admins)", current_value="aucune GPO appliquée",
+                            recommended_value="GPO de refus liée aux OU des postes et serveurs", details={"missing": True})
+        return self.outcome(ctx, [obj])
+
+    def remediation(self, obj, ctx):
+        body = f"""
+# 1. Créer une GPO dédiée, liée aux OU des postes de travail et des serveurs (JAMAIS à l'OU Domain Controllers) :
+#    {comment_safe(self.gpmc_path)}
+#    Ajouter « Domain Admins » et « Enterprise Admins » aux droits : Interdire l'ouverture de session locale, par les services Bureau à distance,
+#    l'accès à cet ordinateur à partir du réseau, en tant que tâche, en tant que service.
+# 2. Tester sur une OU pilote ; documenter un compte de secours.
+Get-ADOrganizationalUnit -Filter * | Select-Object Name, DistinguishedName
+"""
+        return manual_step(self.id, "Restreindre l'ouverture de session des administrateurs du domaine", ctx.domain_name, body, risk="medium",
+                           prerequisites=["Disposer de comptes d'administration de niveau 1 (serveurs) et 2 (postes) pour les tâches courantes."],
+                           explanation=[{"command": "Get-ADOrganizationalUnit", "explanation": "Liste les OU candidates pour la liaison de la GPO."}])
+
+
+SCRIPT_SECTIONS = ("startup", "shutdown", "logon", "logoff")
+
+
+def _unc_host(path: str) -> str | None:
+    p = path.strip().strip('"')
+    if not p.startswith("\\\\"):
+        return None
+    host = p[2:].split("\\")[0]
+    return host or None
+
+
+@register
+class ScriptsOutsideDomain(_GpoSettingsCheck):
+    id = "ADS-GPO-020"
+    title = "Scripts de démarrage ou d'ouverture de session hébergés hors du domaine"
+    severity = "medium"
+    gpmc_path = "Configuration ordinateur / utilisateur > Stratégies > Paramètres Windows > Scripts"
+    description = ("Un script exécuté par GPO (démarrage, arrêt, ouverture ou fermeture de session) ou par l'attribut scriptPath d'un compte "
+                   "est lu depuis un serveur qui n'appartient pas au domaine.")
+    technical_details = ("Le script s'exécute en SYSTEM (démarrage) ou sous l'identité de chaque utilisateur (ouverture de session). Quiconque contrôle "
+                         "le serveur qui l'héberge (autre domaine, serveur non géré, nom DNS disponible) exécute du code sur toutes les machines visées.")
+    risk = "Exécution de code à grande échelle par le propriétaire du serveur hébergeant le script."
+    business_risk = "Compromission en masse des postes, dépendance de sécurité envers un tiers."
+    detection = ("Chemin UNC (scripts.ini / psscripts.ini d'une GPO active, ou scriptPath d'un utilisateur actif) dont l'hôte n'est ni le domaine, "
+                 "ni son nom NetBIOS, ni un ordinateur du domaine.")
+    recommendation = "Déplacer les scripts dans SYSVOL (\\\\<domaine>\\NETLOGON ou le dossier de la GPO) et corriger les chemins."
+    regression_risk = "Faible si le script est recopié à l'identique."
+    validation_procedure = "Tous les chemins de scripts pointent vers le domaine."
+
+    requires = ("gpos", "gpo_settings", "computers")
+
+    def in_domain(self, ctx, host: str) -> bool:
+        h = host.lower()
+        root = ctx.domain_name.lower()
+        if h == root or h.endswith("." + root) or h == (ctx.domain.netbios_name or "").lower():
+            return True
+        names = {c.name.lower() for c in ctx.snapshot.computers} | {(c.dns_hostname or "").lower() for c in ctx.snapshot.computers}
+        return h in names
+
+    def trust_of(self, ctx, host: str) -> str | None:
+        h = host.lower()
+        for t in ctx.snapshot.trusts:
+            n = (t.target or t.name).lower()
+            if h == n or h.endswith("." + n):
+                return t.name
+        return None
+
+    def evaluate(self, ctx):
+        from ..gpo_parse import b64, decode_text, parse_inf, PolicyParseError
+        files = {f.gpo_id.lower(): f for f in ctx.snapshot.gpo_settings}
+        objs = []
+        for g in self.active(ctx):
+            f = files.get(g.gpo_id)
+            for kind in ("machine_scripts", "machine_psscripts", "user_scripts", "user_psscripts"):
+                raw = getattr(f, kind, None) if f else None
+                if not raw:
+                    continue
+                try:
+                    sections = parse_inf(decode_text(b64(raw) or b""))
+                except PolicyParseError as exc:
+                    g.errors.append(f"{kind} : {exc}")
+                    continue
+                for sec in SCRIPT_SECTIONS:
+                    for key, value in sections.get(sec, []):
+                        if not key.lower().endswith("cmdline"):
+                            continue
+                        host = _unc_host(value)
+                        if host and not self.in_domain(ctx, host):
+                            objs.append(gpo_obj(g, f"script {sec}", value, "\\\\<domaine>\\SYSVOL ou NETLOGON", host=host,
+                                                trusted_domain=self.trust_of(ctx, host), file=kind))
+        if ctx.snapshot.module_ok("users"):
+            for u in ctx.snapshot.users:
+                host = _unc_host(u.script_path or "")
+                if u.enabled and host and not self.in_domain(ctx, host):
+                    objs.append(ObjectFinding(name=u.sam, object_type="user", distinguished_name=u.dn, sid=u.sid, attribute="scriptPath",
+                                              current_value=u.script_path, recommended_value="script dans NETLOGON (chemin relatif)",
+                                              details={"host": host, "trusted_domain": self.trust_of(ctx, host)}))
+        return self.outcome(ctx, objs)
+
+    def remediation(self, obj, ctx):
+        body = f"""
+# Script hébergé sur {comment_safe(str(obj.details.get('host')))} : {comment_safe(str(obj.current_value))}
+# 1. Récupérer le script, le relire, puis le copier dans \\\\<domaine>\\NETLOGON (ou dans le dossier Scripts de la GPO).
+# 2. Mettre à jour la GPO (console GPMC > Scripts) ou l'attribut scriptPath de l'utilisateur (chemin relatif à NETLOGON).
+Get-ChildItem -LiteralPath ('\\\\' + $env:USERDNSDOMAIN + '\\NETLOGON') | Select-Object Name, LastWriteTime
+"""
+        return manual_step(self.id, f"Rapatrier dans SYSVOL le script de {obj.name}", obj.distinguished_name or obj.name, body,
+                           risk="medium", modules=(),
+                           prerequisites=["Relire le contenu du script avant de le recopier (il a pu être modifié par le propriétaire du serveur)."],
+                           explanation=[{"command": "Get-ChildItem NETLOGON", "explanation": "Vérifie le contenu actuel du partage NETLOGON."}])

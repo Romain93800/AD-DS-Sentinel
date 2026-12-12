@@ -475,3 +475,35 @@ class Rc4OnlyServiceAccounts(Check):
 
     def remediation(self, obj, ctx):
         return enc_types_step(self.id, obj, ENC_AES, int(obj.current_value), f"Activer AES pour {obj.name}")
+
+
+@register
+class DelegationToKrbtgt(DelegationToDC):
+    id = "ADS-KRB-010"
+    title = "Délégation contrainte vers le service krbtgt"
+    severity = "critical"
+    description = "msDS-AllowedToDelegateTo d'un compte référence le service krbtgt (SPN « krbtgt/... »)."
+    technical_details = ("Déléguer vers krbtgt permet d'obtenir, au nom de n'importe quel utilisateur, un ticket pour le service de délivrance de tickets "
+                         "lui-même, c'est-à-dire l'équivalent d'un TGT de cet utilisateur (y compris d'un administrateur du domaine). "
+                         "La RBCD configurée sur le compte krbtgt est traitée par ADS-KRB-006.")
+    risk = "Usurpation de n'importe quel compte du domaine par le compte délégant."
+    business_risk = "Compromission totale et discrète du domaine (porte dérobée)."
+    detection = "Valeur de msDS-AllowedToDelegateTo commençant par « krbtgt/ » sur un utilisateur, un ordinateur ou un compte de service géré."
+    recommendation = "Supprimer immédiatement la valeur ; la présence de cette délégation est un indicateur de compromission à investiguer."
+    collection_commands = [USER_CMD, COMPUTER_CMD, "Get-ADServiceAccount -Filter * -Properties msDS-AllowedToDelegateTo"]
+    requires = ("users", "computers", "service_accounts")
+    regression_risk = "Aucun usage légitime connu."
+
+    def evaluate(self, ctx):
+        from ..base import ObjectFinding
+        objs = []
+        for k, o in _principals(ctx, include_dcs=True):
+            for spn in o.allowed_to_delegate_to:
+                if spn.lower().startswith("krbtgt/"):
+                    objs.append(_obj(k, o, "msDS-AllowedToDelegateTo", spn, "(retiré)"))
+        for sa in ctx.snapshot.service_accounts:
+            for spn in sa.allowed_to_delegate_to:
+                if spn.lower().startswith("krbtgt/"):
+                    objs.append(ObjectFinding(name=sa.name, object_type=sa.kind, distinguished_name=sa.dn, sid=sa.sid,
+                                              attribute="msDS-AllowedToDelegateTo", current_value=spn, recommended_value="(retiré)"))
+        return CheckOutcome("fail" if objs else "pass", objs)

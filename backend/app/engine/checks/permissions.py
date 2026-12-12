@@ -441,3 +441,64 @@ class IndirectPrivilegePaths(NotImplementedCheck):
     severity = "high"
     description = ("Analyse de graphe (appartenances + ACE + sessions) pour trouver les chaînes de contrôle menant à Tier 0. "
                    "Les contrôles ADS-ACL-001 à 008 couvrent le contrôle direct (1 saut) des objets Tier 0.")
+
+
+@register
+class UnprotectedOus(Check):
+    id = "ADS-ACL-011"
+    title = "Unités d'organisation non protégées contre la suppression accidentelle"
+    category = "permissions"
+    severity = "low"
+    description = "OU dépourvues de l'ACE de refus « Tout le monde : supprimer / supprimer l'arborescence » (case « Protéger contre la suppression accidentelle »)."
+    technical_details = ("La protection ajoute sur l'OU une ACE Deny Everyone (Delete, DeleteTree). Sans elle, une erreur de manipulation ou un script "
+                         "peut supprimer une OU et tous les comptes qu'elle contient en une seule opération.")
+    risk = "Suppression massive d'objets (accidentelle ou malveillante) entraînant une indisponibilité."
+    business_risk = "Arrêt de service, restauration lourde (surtout sans corbeille AD)."
+    detection = "OU sans ACE explicite Deny pour S-1-1-0 portant Delete et DeleteTree."
+    recommendation = "Activer « Protéger contre la suppression accidentelle » sur toutes les OU."
+    references = [{"title": "Set-ADOrganizationalUnit -ProtectedFromAccidentalDeletion (Microsoft Learn)",
+                   "url": "https://learn.microsoft.com/powershell/module/activedirectory/set-adorganizationalunit"}]
+    requires = ("acls", "ous")
+    collection_commands = [ACL_CMD]
+    regression_risk = "Aucun : la suppression reste possible après avoir retiré la protection."
+    validation_procedure = "ProtectedFromAccidentalDeletion = vrai sur l'OU."
+
+    def evaluate(self, ctx):
+        objs = []
+        for acl in ctx.snapshot.acls:
+            if acl.object_type != "ou":
+                continue
+            protected = any(a.type == "Deny" and a.trustee_sid == "S-1-1-0" and not a.is_inherited
+                            and {"Delete", "DeleteTree"} <= {r.strip() for r in a.rights.split(",")} for a in acl.aces)
+            if not protected:
+                objs.append(ObjectFinding(name=acl.object_name or acl.object_dn.split(",")[0][3:], object_type="organizationalUnit",
+                                          distinguished_name=acl.object_dn, attribute="ProtectedFromAccidentalDeletion",
+                                          current_value=False, recommended_value=True))
+        return CheckOutcome("fail" if objs else "pass", objs)
+
+    def remediation(self, obj, ctx):
+        dn = q(obj.distinguished_name or "", "dn")
+        cap = "(Get-ADOrganizationalUnit -Server $Server -Identity $Identity -Properties ProtectedFromAccidentalDeletion).ProtectedFromAccidentalDeletion"
+        def script(value):
+            return f"""
+$Identity = {dn}
+$ADS.before = {cap}
+Set-ADOrganizationalUnit -Server $Server -Identity $Identity -ProtectedFromAccidentalDeletion ${value}
+$ADS.after = {cap}
+$ADS.compliant = ($ADS.after -eq ${value})
+"""
+        verify = f"""
+$Identity = {dn}
+$ADS.after = {cap}
+$ADS.compliant = ($ADS.after -eq $true)
+"""
+        target = obj.distinguished_name or obj.name
+        title = f"Protéger l'OU {obj.name} contre la suppression accidentelle"
+        return RemediationStep(
+            title=title, risk="low", prerequisites=[],
+            script=wrap("remediation", self.id, title, target, script("true")),
+            rollback_script=wrap("rollback", self.id, "Rollback: " + title, target, script("false")),
+            verification_script=wrap("verification", self.id, "Verify: " + title, target, verify),
+            explanation=[{"command": "Set-ADOrganizationalUnit -ProtectedFromAccidentalDeletion $true",
+                          "explanation": "Ajoute l'ACE de refus de suppression (Everyone) sur l'OU."}],
+            changes=[{"object": target, "attribute": "ProtectedFromAccidentalDeletion", "before": False, "after": True}])

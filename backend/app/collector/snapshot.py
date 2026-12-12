@@ -54,6 +54,7 @@ class Domain(_M):
     tombstone_lifetime: int | None = None
     laps_legacy_schema: bool | None = None
     laps_windows_schema: bool | None = None
+    java_schema: bool | None = None   # RFC 2713 javaClassName attribute present in the schema
     sysvol_replication: str | None = None  # DFSR | FRS | None (unknown)
     dfsr_migration_state: int | None = None
 
@@ -120,6 +121,14 @@ class DcHost(_M):
     ldap_simple_binds_no_ssl_24h: int | None = None
 
 
+class RodcInfo(_M):
+    reveal_on_demand: list[str] = Field(default_factory=list)  # msDS-RevealOnDemandGroup (DNs)
+    never_reveal: list[str] = Field(default_factory=list)      # msDS-NeverRevealGroup (DNs)
+    revealed_users: list[str] = Field(default_factory=list)    # msDS-RevealedUsers (DNs of accounts cached on the RODC)
+    krbtgt_link: str | None = None                             # msDS-KrbTgtLink
+    managed_by: str | None = None
+
+
 class DomainController(_M):
     name: str
     hostname: str
@@ -132,6 +141,7 @@ class DomainController(_M):
     is_read_only: bool | None = None
     fsmo_roles: list[str] = Field(default_factory=list)
     host: DcHost | None = None
+    rodc: RodcInfo | None = None
 
 
 class User(_M):
@@ -153,6 +163,9 @@ class User(_M):
     primary_group_id: int | None = None
     sid_history: list[str] = Field(default_factory=list)
     sensitive_attributes: list[str] = Field(default_factory=list)  # attribute NAMES only, never values
+    upn: str | None = None
+    mail: str | None = None
+    script_path: str | None = None
 
 
 class Computer(_M):
@@ -173,6 +186,8 @@ class Computer(_M):
     primary_group_id: int | None = None
     laps_legacy: bool | None = None
     laps_windows: bool | None = None
+    creator_sid: str | None = None   # mS-DS-CreatorSID: set when a user joined the computer (MachineAccountQuota)
+    owner_sid: str | None = None     # owner of the computer object, collected when creator_sid is set
 
 
 class ServiceAccount(_M):
@@ -265,6 +280,10 @@ class GpoSettingsFiles(_M):
     gpo_id: str
     gpttmpl: str | None = None               # Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf
     machine_registry_pol: str | None = None  # Machine\Registry.pol
+    machine_scripts: str | None = None       # Machine\Scripts\scripts.ini (startup/shutdown)
+    machine_psscripts: str | None = None     # Machine\Scripts\psscripts.ini
+    user_scripts: str | None = None          # User\Scripts\scripts.ini (logon/logoff)
+    user_psscripts: str | None = None        # User\Scripts\psscripts.ini
 
 
 class GppPassword(_M):
@@ -302,6 +321,7 @@ class CaCertificate(_M):
     signature_oid: str | None = None
     key_algorithm: str | None = None         # e.g. RSA, ECC
     key_size: int | None = None
+    key_exponent: int | None = None          # RSA public exponent
     not_after: datetime | None = None
 
 
@@ -311,6 +331,14 @@ class CertificateAuthority(_M):
     dn: str
     dns_hostname: str | None = None
     templates: list[str] = Field(default_factory=list)   # published template names (certificateTemplates)
+    certificates: list[CaCertificate] = Field(default_factory=list)
+
+
+class CertStore(_M):
+    """Certificates published forest-wide: root (CN=Certification Authorities), aia, ntauth."""
+    kind: Literal["root", "aia", "ntauth"]
+    name: str
+    dn: str
     certificates: list[CaCertificate] = Field(default_factory=list)
 
 
@@ -354,6 +382,7 @@ class DnsZone(_M):
     is_ds_integrated: bool | None = None
     zone_type: str | None = None
     is_reverse: bool | None = None
+    secure_secondaries: str | None = None  # NoTransfer | TransferAnyServer | TransferToZoneNameServer | TransferToSecureServers
 
 
 class Snapshot(_M):
@@ -376,6 +405,8 @@ class Snapshot(_M):
     acls: list[ObjectAcl] = Field(default_factory=list)
     cert_authorities: list[CertificateAuthority] = Field(default_factory=list)
     cert_templates: list[CertTemplate] = Field(default_factory=list)
+    cert_stores: list[CertStore] = Field(default_factory=list)
+    dns_zone_acls: list[ObjectAcl] = Field(default_factory=list)
     sites: list[Site] = Field(default_factory=list)
     subnets: list[Subnet] = Field(default_factory=list)
     replication_failures: list[ReplicationFailure] = Field(default_factory=list)

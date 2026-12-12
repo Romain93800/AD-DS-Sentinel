@@ -30,7 +30,7 @@ param(
     [Parameter(Mandatory = $true)][string]$OutputPath,
     [string]$Server,
     [string[]]$Modules = @('domain', 'password_policy', 'domain_controllers', 'users', 'computers', 'service_accounts',
-        'privileged_groups', 'trusts', 'ous', 'gpos', 'gpo_settings', 'gpp', 'acls', 'adcs', 'sites', 'replication', 'dns'),
+        'privileged_groups', 'trusts', 'ous', 'gpos', 'gpo_settings', 'gpp', 'acls', 'adcs', 'sites', 'replication', 'dns', 'dns_acls'),
     [switch]$SkipHostChecks
 )
 
@@ -83,6 +83,7 @@ $plan = [ordered]@{
     adcs               = @{ c = @('Get-ADObject -SearchBase CN=Enrollment Services,CN=Public Key Services,... (pKIEnrollmentService)', 'Get-ADObject -SearchBase CN=Certificate Templates,... (pKICertificateTemplate) + DACL'); b = { Get-ADSAdcs } }
     sites              = @{ c = @('Get-ADReplicationSite -Filter *', 'Get-ADReplicationSubnet -Filter *'); b = { Get-ADSSites } }
     replication        = @{ c = @('Get-ADReplicationFailure -Scope Domain'); b = { Get-ADSReplication } }
+    dns_acls           = @{ c = @('Get-ADObject -SearchBase DC=DomainDnsZones / DC=ForestDnsZones (dnsZone) + DACL'); b = { Get-ADSDnsZoneAcls } }
     dns                = @{ c = @('Get-DnsServerZone -ComputerName <DC>'); b = { Get-ADSDns } }
 }
 foreach ($name in $plan.Keys) {

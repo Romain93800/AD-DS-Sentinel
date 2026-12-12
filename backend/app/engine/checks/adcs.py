@@ -332,12 +332,13 @@ class WeakCaCertificates(Check):
     title = "Certificats d'autorité utilisant une cryptographie faible"
     category = "adcs"
     severity = "medium"
-    description = "Certificat d'une autorité d'entreprise encore valide, signé en MD2/MD4/MD5/SHA-1 ou porteur d'une clé RSA de moins de 2048 bits."
+    description = ("Certificat encore valide d'une autorité d'entreprise, d'une racine de confiance, d'une autorité intermédiaire (AIA) ou du magasin NTAuth, "
+                   "signé en MD2/MD4/MD5/SHA-1, ou porteur d'une clé RSA de moins de 2048 bits, d'un exposant RSA faible ou d'une clé DSA.")
     technical_details = ("Les certificats émis héritent de la confiance accordée à l'autorité. Des collisions SHA-1 et MD5 sont pratiques, "
                          "et une clé RSA de 1024 bits est à portée d'attaquants dotés de moyens importants.")
     risk = "Falsification de certificats rattachés à l'autorité (usurpation de serveurs ou d'utilisateurs)."
     business_risk = "Perte de confiance dans toute la PKI interne."
-    detection = "Certificat CA non expiré avec algorithme de signature MD2/MD4/MD5/SHA-1, ou clé RSA < 2048 bits."
+    detection = "Certificat non expiré (autorités, racines, AIA, NTAuth) signé en MD2/MD4/MD5/SHA-1, ou clé RSA < 2048 bits, exposant RSA < 65537, ou clé DSA."
     recommendation = "Renouveler l'autorité avec une nouvelle clé RSA ≥ 3072 bits (ou ECC) et une signature SHA-256 minimum, puis réémettre les certificats."
     references = [{"title": "Renew a certification authority certificate (Microsoft Learn)",
                    "url": "https://learn.microsoft.com/troubleshoot/windows-server/certificates-and-public-key-infrastructure-pki/renew-ca-certificate"}]
@@ -346,27 +347,39 @@ class WeakCaCertificates(Check):
     regression_risk = "Moyen : le renouvellement d'une autorité se planifie (publication de la nouvelle chaîne, AIA/CDP)."
     validation_procedure = "Le certificat actif de l'autorité est signé en SHA-256+ avec une clé ≥ 2048 bits."
 
+    STORE_LABEL = {"root": "racine de confiance", "aia": "autorité intermédiaire (AIA)", "ntauth": "NTAuth (connexion par certificat)"}
+
     def evaluate(self, ctx):
-        if not ctx.snapshot.cert_authorities:
-            return CheckOutcome("pass", message="Aucune autorité de certification d'entreprise dans la forêt.")
-        objs, broken = [], False
-        for ca in ctx.snapshot.cert_authorities:
-            for c in ca.certificates:
+        sources = [(ca.name, ca.dn, "autorité d'entreprise", ca.dns_hostname, ca.certificates) for ca in ctx.snapshot.cert_authorities]
+        sources += [(st.name, st.dn, self.STORE_LABEL.get(st.kind, st.kind), None, st.certificates) for st in ctx.snapshot.cert_stores]
+        if not sources:
+            return CheckOutcome("pass", message="Aucune autorité de certification d'entreprise ni certificat publié dans la forêt.")
+        objs, broken, seen = [], False, set()
+        for name, dn, label, host, certs in sources:
+            for c in certs:
                 if c.not_after and ctx.days_since(c.not_after) is not None and ctx.days_since(c.not_after) > 0:
                     continue  # expired
                 problems = []
                 if c.signature_oid in WEAK_SIGNATURES:
                     problems.append(f"signature {WEAK_SIGNATURES[c.signature_oid]}")
                     broken |= c.signature_oid in BROKEN_SIGNATURES
-                if (c.key_algorithm or "").upper() == "RSA" and c.key_size and c.key_size < 2048:
+                alg = (c.key_algorithm or "").upper()
+                if alg == "RSA" and c.key_size and c.key_size < 2048:
                     problems.append(f"clé RSA {c.key_size} bits")
                     broken |= c.key_size < 1024
-                if problems:
-                    objs.append(ObjectFinding(name=ca.name, object_type="certificationAuthority", distinguished_name=ca.dn,
-                                              attribute="cACertificate", current_value=", ".join(problems),
-                                              recommended_value="SHA-256+ et RSA ≥ 2048 bits",
+                if alg == "RSA" and c.key_exponent is not None and c.key_exponent < 65537:
+                    problems.append(f"exposant public RSA faible ({c.key_exponent})")
+                    broken = True
+                if alg == "DSA":
+                    problems.append("clé DSA")
+                key = (c.thumbprint or "", dn.lower())
+                if problems and key not in seen:
+                    seen.add(key)
+                    objs.append(ObjectFinding(name=name, object_type="certificate", distinguished_name=dn,
+                                              attribute=f"cACertificate ({label})", current_value=", ".join(problems),
+                                              recommended_value="SHA-256+ et RSA ≥ 2048 bits (exposant 65537) ou ECC",
                                               details={"subject": c.subject, "thumbprint": c.thumbprint, "not_after": c.not_after,
-                                                       "dns_hostname": ca.dns_hostname}))
+                                                       "dns_hostname": host, "store": label}))
         return CheckOutcome("fail" if objs else "pass", objs, severity_override="high" if broken else None)
 
     def remediation(self, obj, ctx):

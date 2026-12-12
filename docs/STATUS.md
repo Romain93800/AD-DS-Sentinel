@@ -1,16 +1,44 @@
-# État du projet — itération 2 (12/12/2026)
+# État du projet — itération 3 (12/12/2026)
 
 ## Réalisé
 
 | Phase | Contenu | État |
 |---|---|---|
 | 1. Architecture | `docs/ARCHITECTURE.md`, `SECURITY.md`, `SNAPSHOT_SCHEMA.md`, `CHECKS.md`, `PINGCASTLE_COVERAGE.md` | ✔ |
-| 2. Collecte AD | Collecteur PowerShell modulaire en lecture seule (`collector/`, 9 fichiers). Domaine, politiques, DC (registre, SMB, services Spooler/WebClient, correctifs et événement 2887 via WinRM), utilisateurs, ordinateurs, comptes de service, groupes privilégiés (imbrication résolue, plus Pre-Windows 2000 et Replicator), approbations (y compris types de chiffrement et dernière modification), OU, GPO (permissions, contenu `GptTmpl.inf` / `Registry.pol`, mots de passe GPP), ACL, ADCS (autorités, modèles et leurs DACL), sites, réplication, DNS | ✔ écrit, syntaxe validée par PowerShell 7.7, **non exécuté sur un AD réel** |
-| 3. Analyse | **109 contrôles en 8 catégories, dont 106 implémentés** et 3 « Non implémenté » (ADS-ACL-009 chemins d'attaque, ADS-PKI-007 ESC6, ADS-PKI-008 ESC8). Score, niveau de risque, scores par catégorie, couverture | ✔ testé |
+| 2. Collecte AD | Collecteur PowerShell modulaire en lecture seule (`collector/`, 9 fichiers). Depuis l'itération 3, il relève aussi : stratégie de réplication des RODC, UPN, messagerie et scriptPath des comptes, créateur et propriétaire des ordinateurs joints par un utilisateur, DACL des zones DNS, transferts de zone, scripts de GPO, certificats racine / AIA / NTAuth. Domaine, politiques, DC (registre, SMB, services Spooler/WebClient, correctifs et événement 2887 via WinRM), utilisateurs, ordinateurs, comptes de service, groupes privilégiés (imbrication résolue, plus Pre-Windows 2000 et Replicator), approbations (y compris types de chiffrement et dernière modification), OU, GPO (permissions, contenu `GptTmpl.inf` / `Registry.pol`, mots de passe GPP), ACL, ADCS (autorités, modèles et leurs DACL), sites, réplication, DNS | ✔ écrit, syntaxe validée par PowerShell 7.7, **non exécuté sur un AD réel** |
+| 3. Analyse | **127 contrôles en 8 catégories, dont 124 implémentés** et 3 « Non implémenté » (ADS-ACL-009 chemins d'attaque, ADS-PKI-007 ESC6, ADS-PKI-008 ESC8). Score, niveau de risque, scores par catégorie, couverture | ✔ testé |
 | 4. Interface | 10 modules, connexion/initialisation, détail de vulnérabilité, détail de plan | ✔ testé dans le navigateur |
 | 5. Remédiation | Plans, scripts contextualisés, explication par commande, prérequis, objets modifiés, rollback, vérification, 3 modes, quatre yeux, confirmation, détection de modification partielle, export `.ps1` | ✔ logique testée, **exécution réelle non testée** |
 | 6. Rapports | Exécutif / technique HTML (impression PDF), CSV, JSON, masquage, comparaison d'audits | ✔ testé (PDF natif : à faire) |
 | 7. Sécurité | RBAC, argon2id, JWT, verrouillage, journal d'audit chaîné, anti-injection PowerShell, aucun secret AD stocké | ✔ testé |
+
+### Itération 3 : suite du rattrapage de PingCastle (lot 4, 18 contrôles)
+
+**Couverture : 135 règles complètement, 13 partiellement, 43 non couvertes, sur 191.** Avant ce lot, elle était de 109 + 19 partielles.
+
+* **RODC (6)** :
+  * comptes privilégiés autorisés à la mise en cache, secrets privilégiés déjà mis en cache ;
+  * liste « jamais réplicables » incomplète ;
+  * groupes Allowed / Denied RODC non conformes ;
+  * comptes krbtgt de RODC orphelins.
+* **Comptes et identités (5)** :
+  * collision d'UPN avec un autre compte (élevé si la cible est Tier 0) ;
+  * dNSHostName usurpant un DC (critique, CVE-2022-26923) ;
+  * mot de passe LAPS lisible par l'utilisateur qui a joint le poste ;
+  * délégation vers krbtgt (critique) ;
+  * administrateurs dotés d'une messagerie.
+* **Annuaire et DNS (5)** : OU non protégées contre la suppression, membres non standard du groupe pré-Windows 2000, schéma Java, transferts de zone ouverts, création d'enregistrements DNS par tous les utilisateurs.
+* **GPO (2)** : absence de restriction d'ouverture de session des administrateurs du domaine (tiering), scripts hébergés hors du domaine.
+* **PKI** : ADS-PKI-006 couvre maintenant les racines de confiance, les autorités intermédiaires (AIA) et le magasin NTAuth, ainsi que les clés DSA et les exposants RSA faibles.
+
+Changements de comportement :
+* ADS-INF-016 compte désormais les DC **inscriptibles** : un DC et un RODC ne constituent pas une redondance.
+* ADS-INF-024 ne signale pas « Domain Computers », qui est la restriction recommandée.
+
+Règles volontairement reportées, faute de référence officielle confirmée (pour éviter tout faux « conforme ») :
+* audit des DC (GUID des sous-catégories d'audit avancé) ;
+* proxy utilisateur et épinglage TLS de WSUS (noms des valeurs de registre) ;
+* console de récupération (clé de registre).
 
 ### Itération 2 : rattrapage de PingCastle
 
@@ -40,7 +68,7 @@ Changement de comportement : ADS-ACC-005 (administrateurs inutilisés) exclut d�
   * un domaine vulnérable, où chaque contrôle implémenté détecte les objets attendus.
 * **Lecture des GPO** : les fichiers `Registry.pol` sont lus selon le format PReg (MS-GPREG) et `GptTmpl.inf` est lu en UTF-16 et UTF-8. Un fichier corrompu est signalé (« GPO illisible ») et n'est jamais compté comme conforme.
 * **Données manquantes** : un module absent, un DC injoignable ou un snapshot produit par un collecteur antérieur donnent « non évalué », jamais un faux positif ni un faux « conforme ».
-* **Génération de remédiation** : 311 scripts générés sur le labo vulnérable, dont 90 actions exécutables. Ils n'utilisent que des cmdlets réelles (liste blanche testée), visent l'émulateur PDC et produisent un résultat structuré `ADS-RESULT:`. Les modifications de dSHeuristics et des modèles de certificats relisent la valeur avant d'écrire, et s'arrêtent si elle a changé depuis l'audit.
+* **Génération de remédiation** : 354 scripts générés sur le labo vulnérable, dont 100 actions exécutables. Ils n'utilisent que des cmdlets réelles (liste blanche testée), visent l'émulateur PDC et produisent un résultat structuré `ADS-RESULT:`. Les modifications de dSHeuristics et des modèles de certificats relisent la valeur avant d'écrire, et s'arrêtent si elle a changé depuis l'audit.
 * **Syntaxe PowerShell** : le collecteur, tous les scripts générés et l'export de plan passent l'analyse syntaxique, sans exécution. Aucune erreur, aucune syntaxe réservée à PowerShell 7, aucun paramètre absent de Windows PowerShell 5.1.
 * **Garde-fous** : l'exécution est refusée hors mode `controlled`, sans approbation, avec une mauvaise confirmation, ou quand l'approbateur est le demandeur (quatre yeux). Sans moteur PowerShell, l'exécution échoue proprement. Le générateur de scripts refuse toute valeur non conforme à son format, ce qu'un test a déclenché pendant le développement.
 
@@ -57,23 +85,22 @@ Changement de comportement : ADS-ACC-005 (administrateurs inutilisés) exclut d�
 
 | Suite | Contenu | Résultat |
 |---|---|---|
-| `backend/tests/test_checks.py` | 119 tests : chaque contrôle (labo vulnérable et labo durci), escalade de sévérité, données manquantes, DC injoignable, valeurs par défaut du registre, Entra Connect, reproductibilité, cas limites ADCS | ✔ |
+| `backend/tests/test_checks.py` | 140 tests : chaque contrôle (labo vulnérable et labo durci), escalade de sévérité, données manquantes, DC injoignable, valeurs par défaut du registre, Entra Connect, reproductibilité, cas limites ADCS, RODC illisibles ou retirés, snapshots d'anciens collecteurs | ✔ |
 | `backend/tests/test_gpo_parse.py` | 8 tests : `Registry.pol` (types, directives de suppression, fichiers malformés), `GptTmpl.inf` (UTF-16 avec BOM, UTF-8), GPO illisible signalée | ✔ |
 | `backend/tests/test_security.py` | 16 tests : littéraux PowerShell et injection, conformité de toutes les remédiations générées, collecteur sans verbe d'écriture, absence de fonctionnalités PowerShell 6+ | ✔ |
 | `backend/tests/test_powershell_syntax.py` | 3 tests : analyse syntaxique du collecteur, de tous les scripts générés et de l'export de plan ; vérification que le contrôle détecte bien les erreurs | ✔ |
 | `backend/tests/test_api.py` | 17 tests de bout en bout : authentification, RBAC, import, constats, comparaison, workflow de remédiation, rapports, paramètres, journal d'audit | ✔ |
 | Frontend | `npm run typecheck`, `npm run build` | ✔ |
 
-Total backend : **163 tests réussis**.
+Total backend : **184 tests réussis**.
 
 ## Prochaines étapes
 
 1. **Valider sur un domaine de laboratoire Windows** (Windows Server 2019, 2022 et 2025, RSAT, ADCS). Exécuter le collecteur, comparer avec PingCastle, corriger les écarts, puis exécuter chaque type de remédiation et son rollback.
 2. **Combler la suite des écarts PingCastle** ([PINGCASTLE_COVERAGE.md](PINGCASTLE_COVERAGE.md)) :
-   * RODC (7 règles) ;
-   * contenu des GPO restant : préférences Groups.xml, audit des DC, ASR, options des dossiers, scripts hors domaine ;
+   * RODC : écriture du RODC sur SYSVOL ;
+   * contenu des GPO restant : préférences Groups.xml et Files.xml, audit des DC, ASR, options des dossiers, WSUS (après confirmation des références) ;
    * ADCS côté serveur : ESC6, ESC8, LDAPS/TLS ;
-   * DNS : création d'enregistrements par les utilisateurs authentifiés, transferts de zone ;
    * Exchange ;
    * sauvegarde AD (métadonnées) ;
    * MS14-068 et MS17-010.

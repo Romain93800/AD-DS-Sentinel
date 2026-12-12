@@ -35,6 +35,9 @@ function Get-ADSPrivilegedGroups {
         pre_windows_2000             = @('S-1-5-32-554', $script:ADParams)
         # Protected by AdminSDHolder (needed to recognise legitimate adminCount=1 accounts), not Tier 0
         replicator                   = @('S-1-5-32-552', $script:ADParams)
+        # RODC password replication policy groups (not privileged)
+        allowed_rodc_prg             = @("$dsid-571", $script:ADParams)
+        denied_rodc_prg              = @("$dsid-572", $script:ADParams)
     }
     $cache = @{}
     $resolve = {

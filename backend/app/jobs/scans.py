@@ -23,7 +23,7 @@ _running: set[int] = set()
 _lock = threading.Lock()
 
 MODULES = ("domain", "password_policy", "domain_controllers", "users", "computers", "service_accounts",
-           "privileged_groups", "trusts", "ous", "gpos", "gpo_settings", "gpp", "acls", "adcs", "sites", "replication", "dns")
+           "privileged_groups", "trusts", "ous", "gpos", "gpo_settings", "gpp", "acls", "adcs", "sites", "replication", "dns", "dns_acls")
 
 
 def analyse_and_persist(db, scan: Scan, snap: Snapshot, sha256: str) -> None:

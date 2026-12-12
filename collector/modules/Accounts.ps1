@@ -10,7 +10,7 @@ function Get-ADSUsers {
     $present = @($script:SensitiveAttributes | Where-Object { Test-ADSSchemaAttribute $_ })
     $props = @('userAccountControl', 'lastLogonTimestamp', 'pwdLastSet', 'whenCreated', 'servicePrincipalName', 'adminCount',
         'primaryGroupID', 'sIDHistory', 'msDS-SupportedEncryptionTypes', 'msDS-AllowedToDelegateTo',
-        'msDS-AllowedToActOnBehalfOfOtherIdentity', 'displayName') + $present
+        'msDS-AllowedToActOnBehalfOfOtherIdentity', 'displayName', 'userPrincipalName', 'mail', 'scriptPath') + $present
     $users = New-Object System.Collections.ArrayList
     Get-ADUser @script:ADParams -Filter * -Properties $props -ResultPageSize 1000 | ForEach-Object {
         $u = $_
@@ -33,6 +33,9 @@ function Get-ADSUsers {
             primary_group_id       = Get-ADSProp $u 'primaryGroupID'
             sid_history            = @(@(Get-ADSProp $u 'sIDHistory') | Where-Object { $_ } | ForEach-Object { $_.Value })
             sensitive_attributes   = $sensitive
+            upn                    = Get-ADSProp $u 'userPrincipalName'
+            mail                   = Get-ADSProp $u 'mail'
+            script_path            = Get-ADSProp $u 'scriptPath'
         })
     }
     return [ordered]@{ users = $users.ToArray(); __count = $users.Count }
@@ -42,12 +45,20 @@ function Get-ADSComputers {
     $lapsLegacy = Test-ADSSchemaAttribute 'ms-Mcs-AdmPwdExpirationTime'
     $lapsWindows = Test-ADSSchemaAttribute 'msLAPS-PasswordExpirationTime'
     $props = @('userAccountControl', 'operatingSystem', 'operatingSystemVersion', 'lastLogonTimestamp', 'pwdLastSet', 'dNSHostName',
-        'servicePrincipalName', 'msDS-AllowedToDelegateTo', 'msDS-AllowedToActOnBehalfOfOtherIdentity', 'primaryGroupID')
+        'servicePrincipalName', 'msDS-AllowedToDelegateTo', 'msDS-AllowedToActOnBehalfOfOtherIdentity', 'primaryGroupID', 'mS-DS-CreatorSID')
     if ($lapsLegacy) { $props += 'ms-Mcs-AdmPwdExpirationTime' }
     if ($lapsWindows) { $props += 'msLAPS-PasswordExpirationTime' }
     $list = New-Object System.Collections.ArrayList
     Get-ADComputer @script:ADParams -Filter * -Properties $props -ResultPageSize 1000 | ForEach-Object {
         $c = $_
+        # Computers joined by a user (MachineAccountQuota) carry mS-DS-CreatorSID: read their owner too
+        $creator = Get-ADSProp $c 'mS-DS-CreatorSID'
+        $creatorSid = if ($creator) { [string]$creator.Value } else { $null }
+        $owner = $null
+        if ($creatorSid) {
+            try { $owner = (Get-ADComputer @script:ADParams -Identity $c.DistinguishedName -Properties nTSecurityDescriptor).nTSecurityDescriptor.GetOwner([System.Security.Principal.SecurityIdentifier]).Value }
+            catch { Write-ADSWarning "Propriétaire de $($c.Name) : $($_.Exception.Message)" }
+        }
         [void]$list.Add([ordered]@{
             name                   = $c.Name
             sam                    = $c.SamAccountName
@@ -66,6 +77,8 @@ function Get-ADSComputers {
             primary_group_id       = Get-ADSProp $c 'primaryGroupID'
             laps_legacy            = if ($lapsLegacy) { $null -ne (Get-ADSProp $c 'ms-Mcs-AdmPwdExpirationTime') } else { $false }
             laps_windows           = if ($lapsWindows) { $null -ne (Get-ADSProp $c 'msLAPS-PasswordExpirationTime') } else { $false }
+            creator_sid            = $creatorSid
+            owner_sid              = $owner
         })
     }
     return [ordered]@{ computers = $list.ToArray(); __count = $list.Count }

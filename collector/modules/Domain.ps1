@@ -59,6 +59,7 @@ function Get-ADSDomain {
         tombstone_lifetime    = $tsl
         laps_legacy_schema    = (Test-ADSSchemaAttribute 'ms-Mcs-AdmPwdExpirationTime')
         laps_windows_schema   = (Test-ADSSchemaAttribute 'msLAPS-PasswordExpirationTime')
+        java_schema           = (Test-ADSSchemaAttribute 'javaClassName')
         sysvol_replication    = $sysvol
         dfsr_migration_state  = $state
     }
